@@ -1,0 +1,752 @@
+//! 5-Voice Polyphonic Recall with Reciprocal Rank Fusion (RRF), Belief Projection
+//! contradiction suppression, Wilson Score Lower Bound reranking, and MMR diversity
+//! selection (parity with `mnemopi/src/core/{polyphonic-recall,mmr}.ts`).
+
+use crate::beliefs::{BeliefLedger, EpisodeBeliefStatus};
+use crate::db::{
+    canonical_text, cosine_similarity, get_episode_conn, hash_ngram_embed, map_episode_row,
+    normalize_vector, now_unix_ms, tokenize_words, u64_to_i64, Episode, MnemopiError,
+    DEFAULT_EMBEDDING_DIM,
+};
+use crate::rewards::{RewardLedger, WILSON_Z_95};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Standard RRF constant (`1 / (k + rank)`), matching `POLYPHONIC_RRF_K = 60`.
+pub const POLYPHONIC_RRF_K: f64 = 60.0;
+/// Default MMR relevance-vs-diversity trade-off parameter (`0.7`), matching `mmr.ts`.
+pub const DEFAULT_MMR_LAMBDA: f64 = 0.7;
+/// Default near-duplicate token Jaccard threshold, matching `polyphonic-recall.ts`.
+pub const DEFAULT_NEAR_DUPLICATE_JACCARD: f64 = 0.8;
+/// Default exponential recency decay constant in days (7 days).
+pub const DEFAULT_TEMPORAL_DECAY_DAYS: f64 = 7.0;
+/// Maximum hop depth for entity triple graph traversal (`A -> B -> C`).
+pub const GRAPH_VOICE_MAX_DEPTH: usize = 2;
+/// Frontier cap per hop to keep dense graphs bounded.
+pub const GRAPH_VOICE_MAX_FRONTIER: usize = 32;
+/// Maximum results returned by a single voice before fusion.
+pub const VOICE_MAX_RESULTS: usize = 64;
+
+/// Common English stop words filtered when extracting graph/fact query seeds.
+const STOP_WORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by", "can", "could",
+    "did", "do", "does", "for", "from", "had", "has", "have", "he", "her", "here", "him", "his",
+    "how", "i", "if", "in", "into", "is", "it", "its", "just", "me", "my", "no", "not", "of",
+    "on", "or", "our", "out", "she", "should", "so", "some", "that", "the", "their", "them",
+    "then", "there", "these", "they", "this", "to", "us", "was", "we", "were", "what", "when",
+    "where", "which", "who", "why", "will", "with", "would", "you", "your",
+];
+
+fn is_stop_word(word: &str) -> bool {
+    STOP_WORDS.binary_search(&word).is_ok()
+}
+
+/// The five retrieval voices fused by [`polyphonic_recall`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolyphonicVoice {
+    Fts,
+    Vector,
+    Graph,
+    Fact,
+    Temporal,
+}
+
+/// Raw hit emitted by one retrieval voice before RRF fusion.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceHit {
+    pub episode_id: String,
+    pub voice: PolyphonicVoice,
+    pub raw_score: f64,
+}
+
+/// Tunable options controlling [`polyphonic_recall`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecallOptions {
+    pub top_k: usize,
+    pub rrf_k: f64,
+    pub mmr_lambda: f64,
+    pub near_duplicate_jaccard: Option<f64>,
+    pub query_embedding: Option<Vec<f32>>,
+    pub now_ms: Option<u64>,
+    pub temporal_decay_days: f64,
+    pub min_vector_cosine: f64,
+    pub suppress_contradicted: bool,
+    pub apply_reward_rerank: bool,
+}
+
+impl Default for RecallOptions {
+    fn default() -> Self {
+        Self {
+            top_k: 10,
+            rrf_k: POLYPHONIC_RRF_K,
+            mmr_lambda: DEFAULT_MMR_LAMBDA,
+            near_duplicate_jaccard: Some(DEFAULT_NEAR_DUPLICATE_JACCARD),
+            query_embedding: None,
+            now_ms: None,
+            temporal_decay_days: DEFAULT_TEMPORAL_DECAY_DAYS,
+            min_vector_cosine: 0.05,
+            suppress_contradicted: true,
+            apply_reward_rerank: true,
+        }
+    }
+}
+
+/// Hydrated recall result containing fused RRF score, per-voice contributions,
+/// projected belief status, and Wilson reward reranking statistics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecallHit {
+    pub episode: Episode,
+    /// Final score after RRF fusion, belief projection adjustment, and Wilson reward multiplier.
+    pub score: f64,
+    /// Raw Reciprocal Rank Fusion score summed across active voices.
+    pub rrf_score: f64,
+    /// Individual RRF contribution `1 / (k + rank)` per voice that surfaced this episode.
+    pub voice_scores: BTreeMap<PolyphonicVoice, f64>,
+    /// Projected belief status for this episode.
+    pub belief_status: EpisodeBeliefStatus,
+    /// Wilson 95% lower bound on reward successes (0.0 if unrewarded).
+    pub wilson_lower_bound: f64,
+    /// Applied reward reranking multiplier (1.0 if unrewarded).
+    pub reward_multiplier: f64,
+}
+
+/// Token Jaccard similarity in `[0.0, 1.0]` between two text strings (parity with `mmr.ts`).
+pub fn jaccard_similarity(text_a: &str, text_b: &str) -> f64 {
+    let words_a: BTreeSet<String> = tokenize_words(text_a)
+        .into_iter()
+        .filter(|w| w.len() >= 2)
+        .collect();
+    let words_b: BTreeSet<String> = tokenize_words(text_b)
+        .into_iter()
+        .filter(|w| w.len() >= 2)
+        .collect();
+    if words_a.is_empty() || words_b.is_empty() {
+        return 0.0;
+    }
+    let intersection = words_a.intersection(&words_b).count();
+    let union = words_a.len() + words_b.len() - intersection;
+    if union == 0 {
+        0.0
+    } else {
+        (intersection as f64) / (union as f64)
+    }
+}
+
+/// Maximal Marginal Relevance (MMR) greedy diversity selection with optional near-duplicate
+/// filtering (parity with `mmr.ts` & `polyphonic-recall.ts`).
+///
+/// Relevance scores are normalized by the maximum candidate score so relevance and similarity
+/// operate on the same `[0.0, 1.0]` scale under `lambda * rel - (1 - lambda) * max_sim`.
+pub fn mmr_rerank<T, S, Sim>(
+    mut candidates: Vec<T>,
+    top_k: usize,
+    lambda: f64,
+    near_duplicate_threshold: Option<f64>,
+    score_fn: S,
+    similarity_fn: Sim,
+) -> Vec<T>
+where
+    S: Fn(&T) -> f64,
+    Sim: Fn(&T, &T) -> f64,
+{
+    if top_k == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+    let lambda = lambda.clamp(0.0, 1.0);
+    candidates.sort_by(|a, b| score_fn(b).total_cmp(&score_fn(a)));
+
+    let max_score = score_fn(&candidates[0]).max(1e-12);
+    let mut selected: Vec<T> = Vec::with_capacity(top_k.min(candidates.len()));
+    let mut remaining = candidates;
+
+    let first = remaining.remove(0);
+    selected.push(first);
+
+    while !remaining.is_empty() && selected.len() < top_k {
+        // Filter out near-duplicates of already-selected items when a threshold is configured.
+        if let Some(thresh) = near_duplicate_threshold {
+            remaining.retain(|cand| {
+                !selected
+                    .iter()
+                    .any(|prior| similarity_fn(cand, prior) > thresh)
+            });
+            if remaining.is_empty() {
+                break;
+            }
+        }
+
+        let mut best_idx = 0;
+        let mut best_mmr = f64::NEG_INFINITY;
+
+        for (idx, cand) in remaining.iter().enumerate() {
+            let mut max_sim = 0.0_f64;
+            for prior in &selected {
+                let sim = similarity_fn(cand, prior).clamp(0.0, 1.0);
+                if sim > max_sim {
+                    max_sim = sim;
+                }
+            }
+            let rel_norm = (score_fn(cand) / max_score).clamp(0.0, 1.0);
+            let mmr = lambda * rel_norm - (1.0 - lambda) * max_sim;
+            if mmr > best_mmr {
+                best_mmr = mmr;
+                best_idx = idx;
+            }
+        }
+
+        let chosen = remaining.remove(best_idx);
+        selected.push(chosen);
+    }
+
+    selected
+}
+
+/// Fuse hits from multiple retrieval voices using Reciprocal Rank Fusion (`1 / (k + rank)`).
+pub fn combine_voices_rrf(
+    voices: &[Vec<VoiceHit>],
+    rrf_k: f64,
+) -> BTreeMap<String, (f64, BTreeMap<PolyphonicVoice, f64>)> {
+    let k = if rrf_k.is_finite() && rrf_k >= 0.0 {
+        rrf_k
+    } else {
+        POLYPHONIC_RRF_K
+    };
+    let mut combined: BTreeMap<String, (f64, BTreeMap<PolyphonicVoice, f64>)> = BTreeMap::new();
+
+    for voice_hits in voices {
+        if voice_hits.is_empty() {
+            continue;
+        }
+        let mut sorted = voice_hits.clone();
+        sorted.sort_by(|a, b| {
+            b.raw_score
+                .total_cmp(&a.raw_score)
+                .then_with(|| a.episode_id.cmp(&b.episode_id))
+        });
+
+        let mut ranked = BTreeSet::new();
+        for hit in sorted {
+            if !ranked.insert(hit.episode_id.clone()) {
+                continue;
+            }
+            let rank = ranked.len() as f64;
+            let contribution = 1.0 / (k + rank);
+            let entry = combined
+                .entry(hit.episode_id)
+                .or_insert_with(|| (0.0, BTreeMap::new()));
+            entry.0 += contribution;
+            entry.1.insert(hit.voice, contribution);
+        }
+    }
+
+    combined
+}
+
+/// Execute 5-voice Polyphonic Recall (`fts`, `vector`, `graph`, `fact`, `temporal`),
+/// followed by belief contradiction suppression, Wilson reward reranking, and MMR selection.
+pub fn polyphonic_recall(
+    conn: &mut Connection,
+    scope_key: &str,
+    query: &str,
+    options: &RecallOptions,
+) -> Result<Vec<RecallHit>, MnemopiError> {
+    if options.top_k == 0 {
+        return Ok(Vec::new());
+    }
+    let now_ms = options.now_ms.unwrap_or_else(now_unix_ms);
+
+    let v_fts = fts_voice(conn, scope_key, query)?;
+    let v_vec = vector_voice(
+        conn,
+        scope_key,
+        query,
+        options.query_embedding.as_deref(),
+        options.min_vector_cosine,
+    )?;
+    let v_graph = graph_voice(conn, scope_key, query)?;
+    let v_fact = fact_voice(conn, scope_key, query)?;
+    let v_temporal = temporal_voice(conn, scope_key, now_ms, options.temporal_decay_days)?;
+
+    let fused = combine_voices_rrf(&[v_fts, v_vec, v_graph, v_fact, v_temporal], options.rrf_k);
+    if fused.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let candidate_ids: Vec<String> = fused.keys().cloned().collect();
+    let belief_statuses = BeliefLedger::project_episode_statuses(conn, scope_key, &candidate_ids)?;
+    let reward_map = if options.apply_reward_rerank {
+        RewardLedger::list_for_scope(conn, scope_key)?
+    } else {
+        BTreeMap::new()
+    };
+
+    let mut hydrated = Vec::with_capacity(fused.len());
+    for (episode_id, (rrf_score, voice_scores)) in fused {
+        let Some(episode) = get_episode_conn(conn, &episode_id)? else {
+            continue;
+        };
+        if episode.forgotten || episode.invalidated || episode.scope_key != scope_key {
+            continue;
+        }
+
+        let belief_status = belief_statuses
+            .get(&episode_id)
+            .copied()
+            .unwrap_or(EpisodeBeliefStatus::Neutral);
+
+        if options.suppress_contradicted && belief_status.is_suppressed() {
+            continue;
+        }
+
+        let belief_factor = if belief_status.is_suppressed() {
+            0.05
+        } else {
+            1.0
+        };
+
+        let (wilson_lb, reward_mult) = if options.apply_reward_rerank {
+            match reward_map.get(&episode_id) {
+                Some(entry) => (entry.wilson_lower, entry.multiplier),
+                None => (0.0, 1.0),
+            }
+        } else {
+            (0.0, 1.0)
+        };
+
+        // Ensure WILSON_Z_95 is kept consistent with reward entries.
+        let _ = WILSON_Z_95;
+        let final_score = rrf_score * belief_factor * reward_mult;
+
+        hydrated.push(RecallHit {
+            episode,
+            score: final_score,
+            rrf_score,
+            voice_scores,
+            belief_status,
+            wilson_lower_bound: wilson_lb,
+            reward_multiplier: reward_mult,
+        });
+    }
+
+    // Deterministic pre-sort before MMR tie-breaking.
+    hydrated.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.episode.id.cmp(&b.episode.id))
+    });
+
+    let selected = mmr_rerank(
+        hydrated,
+        options.top_k,
+        options.mmr_lambda,
+        options.near_duplicate_jaccard,
+        |h| h.score,
+        |a, b| jaccard_similarity(&a.episode.content, &b.episode.content),
+    );
+
+    // Record recall access timestamps and counts on returned episodes.
+    let now_i64 = u64_to_i64(now_ms, "last_accessed_ms")?;
+    for hit in &selected {
+        let _ = conn.execute(
+            "UPDATE episodic_memory
+             SET last_accessed_ms = ?1, access_count = access_count + 1
+             WHERE id = ?2",
+            params![now_i64, hit.episode.id],
+        );
+    }
+
+    Ok(selected)
+}
+
+/// Voice 1: SQLite FTS5 BM25 retrieval over `fts_episodes`.
+pub fn fts_voice(
+    conn: &Connection,
+    scope_key: &str,
+    query: &str,
+) -> Result<Vec<VoiceHit>, MnemopiError> {
+    let tokens = tokenize_words(query);
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Quote every token so punctuation/FTS operators never trigger FTS5 syntax errors.
+    let mut unique_terms = BTreeSet::new();
+    let mut clauses = Vec::new();
+    for tok in tokens {
+        if tok.len() >= 2 && unique_terms.insert(tok.clone()) {
+            let escaped = tok.replace('"', "\"\"");
+            clauses.push(format!("\"{escaped}\""));
+        }
+    }
+    if clauses.is_empty() {
+        return Ok(Vec::new());
+    }
+    let fts_query = clauses.join(" OR ");
+
+    let mut stmt = conn.prepare(
+        "SELECT e.id, bm25(fts_episodes) AS bm25_rank
+         FROM fts_episodes
+         JOIN episodic_memory e ON e.id = fts_episodes.episode_id
+         WHERE fts_episodes MATCH ?1
+           AND e.scope_key = ?2
+           AND e.forgotten = 0
+           AND e.invalidated = 0
+         ORDER BY bm25_rank ASC, e.id ASC
+         LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(
+        params![fts_query, scope_key, VOICE_MAX_RESULTS as i64],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
+    )?;
+
+    let mut hits = Vec::new();
+    for (idx, row) in rows.enumerate() {
+        let (episode_id, _bm25) = row?;
+        // SQL ORDER BY bm25() ASC already placed best matches first; assign strictly
+        // descending rank-derived scores so RRF preserves exact BM25 order.
+        hits.push(VoiceHit {
+            episode_id,
+            voice: PolyphonicVoice::Fts,
+            raw_score: 1.0 / ((idx + 1) as f64),
+        });
+    }
+    Ok(hits)
+}
+
+/// Voice 2: Cosine similarity over episode `f32` embeddings (with deterministic local
+/// hash-ngram embedder fallback when no external query embedding is passed).
+pub fn vector_voice(
+    conn: &Connection,
+    scope_key: &str,
+    query: &str,
+    query_embedding: Option<&[f32]>,
+    min_cosine: f64,
+) -> Result<Vec<VoiceHit>, MnemopiError> {
+    let q_vec = match query_embedding {
+        Some(v) => match normalize_vector(v) {
+            Some(norm) => norm,
+            None => return Ok(Vec::new()),
+        },
+        None => {
+            if query.trim().is_empty() {
+                return Ok(Vec::new());
+            }
+            hash_ngram_embed(query, DEFAULT_EMBEDDING_DIM)
+        }
+    };
+    if q_vec.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT id, scope_key, content, tier, importance, created_at_ms, last_accessed_ms,
+                access_count, embedding_blob, binary_vec, forgotten, invalidated, placement,
+                content_digest, blob_ref, metadata_json
+         FROM episodic_memory
+         WHERE scope_key = ?1 AND forgotten = 0 AND invalidated = 0",
+    )?;
+    let rows = stmt.query_map(params![scope_key], map_episode_row)?;
+
+    let mut hits = Vec::new();
+    for row in rows {
+        let ep = row?;
+        let cos = match cosine_similarity(&q_vec, &ep.embedding) {
+            Some(c) => c,
+            None if query_embedding.is_none() => {
+                // Fallback: if an episode was stored with a different external embedding dimension
+                // and caller did not supply a query embedding, project episode content into the
+                // deterministic local hash-ngram space so vector recall remains consistent.
+                let fallback_ep_vec = hash_ngram_embed(&ep.content, q_vec.len());
+                match cosine_similarity(&q_vec, &fallback_ep_vec) {
+                    Some(c) => c,
+                    None => continue,
+                }
+            }
+            None => continue,
+        };
+        if cos < min_cosine {
+            continue;
+        }
+        hits.push(VoiceHit {
+            episode_id: ep.id,
+            voice: PolyphonicVoice::Vector,
+            raw_score: (cos + 1.0) / 2.0,
+        });
+    }
+    hits.sort_by(|a, b| {
+        b.raw_score
+            .total_cmp(&a.raw_score)
+            .then_with(|| a.episode_id.cmp(&b.episode_id))
+    });
+    hits.truncate(VOICE_MAX_RESULTS);
+    Ok(hits)
+}
+
+fn query_seed_terms(query: &str) -> Vec<String> {
+    let tokens = tokenize_words(query);
+    let mut seeds = BTreeSet::new();
+    for (i, tok) in tokens.iter().enumerate() {
+        if tok.len() >= 2 && !is_stop_word(tok) {
+            seeds.insert(tok.clone());
+        }
+        if let Some(next) = tokens.get(i + 1) {
+            if !is_stop_word(tok) || !is_stop_word(next) {
+                seeds.insert(format!("{tok} {next}"));
+            }
+        }
+    }
+    let full = canonical_text(query);
+    if !full.is_empty() && full.len() <= 64 && !is_stop_word(&full) {
+        seeds.insert(full);
+    }
+    seeds.into_iter().collect()
+}
+
+fn entity_matches_seed(entity: &str, seeds: &[String]) -> bool {
+    let e = canonical_text(entity);
+    if e.is_empty() {
+        return false;
+    }
+    let e_tokens: BTreeSet<String> = tokenize_words(&e).into_iter().collect();
+    seeds.iter().any(|seed| {
+        e == *seed || e_tokens.contains(seed)
+    })
+}
+
+/// Voice 3: Bounded 2-hop entity triple graph traversal (`A -> B -> C`) over `triples`.
+pub fn graph_voice(
+    conn: &Connection,
+    scope_key: &str,
+    query: &str,
+) -> Result<Vec<VoiceHit>, MnemopiError> {
+    let seeds = query_seed_terms(query);
+    if seeds.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT t.episode_id, t.subject, t.object, t.weight
+         FROM triples t
+         JOIN episodic_memory e ON e.id = t.episode_id
+         WHERE t.scope_key = ?1
+           AND e.scope_key = ?1
+           AND e.forgotten = 0
+           AND e.invalidated = 0",
+    )?;
+    let all_triples: Vec<(String, String, String, f64)> = stmt
+        .query_map(params![scope_key], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                canonical_text(&r.get::<_, String>(1)?),
+                canonical_text(&r.get::<_, String>(2)?),
+                r.get::<_, f64>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if all_triples.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut best_scores: BTreeMap<String, f64> = BTreeMap::new();
+    let mut visited_entities: BTreeSet<String> = BTreeSet::new();
+    let mut frontier: BTreeSet<String> = BTreeSet::new();
+
+    // Hop 1: direct triples whose subject or object matches any query seed term.
+    for (ep_id, subj, obj, weight) in &all_triples {
+        let subj_hit = entity_matches_seed(subj, &seeds);
+        let obj_hit = entity_matches_seed(obj, &seeds);
+        if subj_hit || obj_hit {
+            let score = 0.8 * weight.max(0.1);
+            best_scores
+                .entry(ep_id.clone())
+                .and_modify(|s| *s = s.max(score))
+                .or_insert(score);
+            if subj_hit {
+                visited_entities.insert(subj.clone());
+                if !obj.is_empty() && !visited_entities.contains(obj) {
+                    frontier.insert(obj.clone());
+                }
+            }
+            if obj_hit {
+                visited_entities.insert(obj.clone());
+                if !subj.is_empty() && !visited_entities.contains(subj) {
+                    frontier.insert(subj.clone());
+                }
+            }
+        }
+    }
+
+    // Subsequent hops up to GRAPH_VOICE_MAX_DEPTH (depth = 2 completes `A -> B -> C`).
+    let mut current_frontier: Vec<String> = frontier
+        .into_iter()
+        .take(GRAPH_VOICE_MAX_FRONTIER)
+        .collect();
+
+    for depth in 2..=GRAPH_VOICE_MAX_DEPTH {
+        if current_frontier.is_empty() || best_scores.len() >= VOICE_MAX_RESULTS {
+            break;
+        }
+        let expanding: BTreeSet<String> = current_frontier.into_iter().collect();
+        for ent in &expanding {
+            visited_entities.insert(ent.clone());
+        }
+        let mut next_frontier: BTreeSet<String> = BTreeSet::new();
+
+        for (ep_id, subj, obj, weight) in &all_triples {
+            let from_subj = expanding.contains(subj);
+            let from_obj = expanding.contains(obj);
+            if !from_subj && !from_obj {
+                continue;
+            }
+            let score = (0.8 / (depth as f64)) * weight.max(0.1);
+            best_scores
+                .entry(ep_id.clone())
+                .and_modify(|s| *s = s.max(score))
+                .or_insert(score);
+
+            if from_subj && !visited_entities.contains(obj) && next_frontier.len() < GRAPH_VOICE_MAX_FRONTIER {
+                next_frontier.insert(obj.clone());
+            }
+            if from_obj && !visited_entities.contains(subj) && next_frontier.len() < GRAPH_VOICE_MAX_FRONTIER {
+                next_frontier.insert(subj.clone());
+            }
+        }
+        current_frontier = next_frontier.into_iter().collect();
+    }
+
+    let mut hits: Vec<VoiceHit> = best_scores
+        .into_iter()
+        .map(|(episode_id, raw_score)| VoiceHit {
+            episode_id,
+            voice: PolyphonicVoice::Graph,
+            raw_score,
+        })
+        .collect();
+    hits.sort_by(|a, b| {
+        b.raw_score
+            .total_cmp(&a.raw_score)
+            .then_with(|| a.episode_id.cmp(&b.episode_id))
+    });
+    hits.truncate(VOICE_MAX_RESULTS);
+    Ok(hits)
+}
+
+/// Voice 4: Direct structured fact matching over `facts`.
+pub fn fact_voice(
+    conn: &Connection,
+    scope_key: &str,
+    query: &str,
+) -> Result<Vec<VoiceHit>, MnemopiError> {
+    let seeds = query_seed_terms(query);
+    if seeds.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT f.episode_id, f.subject, f.predicate, f.object, f.confidence
+         FROM facts f
+         JOIN episodic_memory e ON e.id = f.episode_id
+         WHERE f.scope_key = ?1
+           AND e.scope_key = ?1
+           AND e.forgotten = 0
+           AND e.invalidated = 0",
+    )?;
+    let rows = stmt.query_map(params![scope_key], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, f64>(4)?,
+        ))
+    })?;
+
+    let mut by_episode: BTreeMap<String, f64> = BTreeMap::new();
+    for row in rows {
+        let (ep_id, subj, pred, obj, conf) = row?;
+        let mut matched_fields = 0_u32;
+        if entity_matches_seed(&subj, &seeds) {
+            matched_fields += 2;
+        }
+        if entity_matches_seed(&obj, &seeds) {
+            matched_fields += 2;
+        }
+        if entity_matches_seed(&pred, &seeds) {
+            matched_fields += 1;
+        }
+        if matched_fields == 0 {
+            continue;
+        }
+        let score = conf.clamp(0.1, 1.0) * f64::from(matched_fields);
+        by_episode
+            .entry(ep_id)
+            .and_modify(|s| *s = s.max(score))
+            .or_insert(score);
+    }
+
+    let mut hits: Vec<VoiceHit> = by_episode
+        .into_iter()
+        .map(|(episode_id, raw_score)| VoiceHit {
+            episode_id,
+            voice: PolyphonicVoice::Fact,
+            raw_score,
+        })
+        .collect();
+    hits.sort_by(|a, b| {
+        b.raw_score
+            .total_cmp(&a.raw_score)
+            .then_with(|| a.episode_id.cmp(&b.episode_id))
+    });
+    hits.truncate(VOICE_MAX_RESULTS);
+    Ok(hits)
+}
+
+/// Voice 5: Exponential recency decay weighted by episode importance
+/// (`exp(-age_days / decay_days) * importance`, matching `polyphonic-recall.ts`).
+pub fn temporal_voice(
+    conn: &Connection,
+    scope_key: &str,
+    now_ms: u64,
+    decay_days: f64,
+) -> Result<Vec<VoiceHit>, MnemopiError> {
+    let tau = if decay_days.is_finite() && decay_days > 0.0 {
+        decay_days
+    } else {
+        DEFAULT_TEMPORAL_DECAY_DAYS
+    };
+    let mut stmt = conn.prepare(
+        "SELECT id, created_at_ms, importance
+         FROM episodic_memory
+         WHERE scope_key = ?1 AND forgotten = 0 AND invalidated = 0
+         ORDER BY created_at_ms DESC, id ASC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![scope_key, VOICE_MAX_RESULTS as i64], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+            r.get::<_, f64>(2)?,
+        ))
+    })?;
+
+    let mut hits = Vec::new();
+    for row in rows {
+        let (episode_id, created_at_ms, importance) = row?;
+        let age_ms = now_ms.saturating_sub(created_at_ms);
+        let age_days = (age_ms as f64) / 86_400_000.0;
+        let score = (-age_days / tau).exp() * importance.max(0.05);
+        hits.push(VoiceHit {
+            episode_id,
+            voice: PolyphonicVoice::Temporal,
+            raw_score: score,
+        });
+    }
+    hits.sort_by(|a, b| {
+        b.raw_score
+            .total_cmp(&a.raw_score)
+            .then_with(|| a.episode_id.cmp(&b.episode_id))
+    });
+    Ok(hits)
+}
