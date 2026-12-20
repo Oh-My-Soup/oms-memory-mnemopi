@@ -6,8 +6,9 @@ use crate::beliefs::{BeliefAuthority, BeliefLedger, BeliefObservation, BeliefRec
 use crate::db::{
     canonical_text, decode_f32_blob, encode_binary_sign_vector, encode_f32_blob, get_episode_conn,
     hash_ngram_embed, insert_episode_conn, insert_fact_conn, insert_triple_conn, normalize_vector,
-    now_unix_ms, region_from_db, region_to_db, sanitize_memory_placement, u64_to_i64, Episode,
-    MnemopiError, NewEpisodeInput, TripleRecord, WorkingMemoryItem, DEFAULT_EMBEDDING_DIM,
+    now_unix_ms, region_from_db, region_to_db, sanitize_finite_f64, sanitize_memory_placement,
+    u64_to_i64, Episode, MnemopiError, NewEpisodeInput, TripleRecord, WorkingMemoryItem,
+    DEFAULT_EMBEDDING_DIM,
 };
 use crate::recall::{polyphonic_recall, RecallHit, RecallOptions};
 use oms_contracts::{BlobRef, ContentDigest, PromptRegion};
@@ -133,7 +134,9 @@ pub fn extract_relations_from_text(content: &str) -> Vec<ExtractedRelation> {
             continue;
         }
         let mut is_correction = false;
-        let lower_prefix = sentence.to_lowercase();
+        // Use ASCII-only lowercasing so UTF-8 byte offsets stay strictly identical to `sentence`
+        // (Unicode `to_lowercase()` expands chars like `İ` from 2 bytes to 3 bytes).
+        let lower_prefix = sentence.to_ascii_lowercase();
         for prefix in ["correction:", "actually:", "update:", "fix:"] {
             if lower_prefix.starts_with(prefix) {
                 is_correction = true;
@@ -141,7 +144,7 @@ pub fn extract_relations_from_text(content: &str) -> Vec<ExtractedRelation> {
                 break;
             }
         }
-        let lower = sentence.to_lowercase();
+        let lower = sentence.to_ascii_lowercase();
         for &(needle, canonical_pred) in PREDICATES {
             if let Some(pos) = lower.find(needle) {
                 let subj = sentence[..pos].trim().trim_matches('"').trim_matches('\'');
@@ -186,7 +189,7 @@ pub fn retain_working(
     let id = format!("wm_{}", uuid::Uuid::new_v4().simple());
     let created_at_ms = input.created_at_ms.unwrap_or_else(now_unix_ms);
     let created_i64 = u64_to_i64(created_at_ms, "created_at_ms")?;
-    let importance = input.importance.clamp(0.0, 1.0);
+    let importance = sanitize_finite_f64(input.importance, 0.6, 0.0, 1.0);
     let placement = sanitize_memory_placement(input.placement);
 
     let embedding = match input.embedding {
@@ -392,11 +395,11 @@ pub fn edit_memory(
 
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
-                "INSERT OR REPLACE INTO contribution_blobs (blob_ref, scope_key, sha256_hex, bytes)
+                "INSERT OR IGNORE INTO contribution_blobs (scope_key, blob_ref, sha256_hex, bytes)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![
-                    new_blob_ref.as_str(),
                     existing.scope_key,
+                    new_blob_ref.as_str(),
                     new_digest.as_hex(),
                     new_content.as_bytes(),
                 ],

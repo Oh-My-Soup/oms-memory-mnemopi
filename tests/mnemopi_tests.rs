@@ -5,9 +5,10 @@ use oms_contracts::{
     ModuleManifest, PromptRegion, RetentionRecord, RetentionStatus, SessionId,
 };
 use oms_memory_mnemopi::{
-    jaccard_similarity, mmr_rerank, scope_key, wilson_lower_bound, BeliefAuthority,
-    BeliefObservation, BeliefStatus, EpisodeBeliefStatus, MemoryEditOp, MnemopiMemorySystem,
-    NewEpisodeInput, PolyphonicVoice, RecallOptions, WorkingMemoryInput, WILSON_Z_95,
+    extract_relations_from_text, jaccard_similarity, mmr_rerank, scope_key, wilson_lower_bound,
+    BeliefAuthority, BeliefObservation, BeliefStatus, EpisodeBeliefStatus, MemoryEditOp,
+    MnemopiError, MnemopiMemorySystem, NewEpisodeInput, PolyphonicVoice, RecallOptions,
+    WorkingMemoryInput, WILSON_Z_95,
 };
 use oms_sdk::MemorySystem;
 
@@ -687,4 +688,140 @@ async fn test_5_oms_sdk_memory_system_compliance_and_hard_delete() {
     // Clean up temporary directory.
     drop(mem);
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn h17_unicode_case_expansion_does_not_panic_in_relation_extraction_or_consolidation() {
+    // Turkish dotted capital 'İ' (U+0130, 2 UTF-8 bytes) expands to 3 bytes under `.to_lowercase()`,
+    // which previously shifted byte indices and panicked when slicing `sentence`.
+    let r1 = extract_relations_from_text("İİ is x");
+    assert_eq!(r1.len(), 1);
+    assert_eq!(r1[0].subject, "İİ");
+    assert_eq!(r1[0].predicate, "is");
+    assert_eq!(r1[0].object, "x");
+
+    let r2 = extract_relations_from_text("İa is é");
+    assert_eq!(r2.len(), 1);
+    assert_eq!(r2[0].subject, "İa");
+    assert_eq!(r2[0].predicate, "is");
+    assert_eq!(r2[0].object, "é");
+
+    let r3 = extract_relations_from_text("correction: İİ is y");
+    assert_eq!(r3.len(), 1);
+    assert!(r3[0].is_correction);
+    assert_eq!(r3[0].subject, "İİ");
+    assert_eq!(r3[0].object, "y");
+
+    // End-to-end working -> episodic consolidation with Unicode expanding text must succeed cleanly.
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let scope = test_scope("unicode-consolidate");
+    let skey = scope_key(&scope);
+    mem.retain_working(WorkingMemoryInput::new(&skey, "sess-u", "İİ is x; İa is é"))
+        .expect("retain working");
+    let report = mem.consolidate(&scope).expect("consolidate without panic");
+    assert_eq!(report.promoted_episode_ids.len(), 1);
+    assert_eq!(report.extracted_facts, 2);
+    assert_eq!(report.extracted_triples, 2);
+}
+
+#[tokio::test]
+async fn h18_cross_scope_identical_content_blobs_survive_sibling_delete_scope() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let scope_a = test_scope("tenant-scope-a");
+    let scope_b = test_scope("tenant-scope-b");
+    let skey_a = scope_key(&scope_a);
+    let skey_b = scope_key(&scope_b);
+
+    let shared_secret = "Shared identical architecture guidance blob content";
+    let ep_a = mem
+        .insert_episode(NewEpisodeInput::new(&skey_a, shared_secret))
+        .expect("insert ep_a");
+    // Scope B inserts the exact same content (same SHA-256 `blob_ref`)!
+    let ep_b = mem
+        .insert_episode(NewEpisodeInput::new(&skey_b, shared_secret))
+        .expect("insert ep_b");
+    assert_eq!(ep_a.blob_ref, ep_b.blob_ref);
+
+    // Deleting Scope B must NOT delete Scope A's blob ownership or bytes!
+    mem.delete_scope(&scope_b)
+        .await
+        .expect("delete scope_b");
+
+    // Scope B's scoped lookup is gone (NotFound).
+    let b_err = mem
+        .load_contribution_bytes_scoped(&scope_b, &ep_b.blob_ref)
+        .expect_err("deleted scope B must no longer own blob");
+    assert!(matches!(b_err, MnemopiError::NotFound(_)), "{b_err:?}");
+
+    // Scope A's blob MUST remain readable via both scoped and unscoped loaders!
+    let bytes_scoped_a = mem
+        .load_contribution_bytes_scoped(&scope_a, &ep_a.blob_ref)
+        .expect("scope A scoped blob must survive sibling delete_scope");
+    assert_eq!(bytes_scoped_a, shared_secret.as_bytes());
+
+    let bytes_unscoped = mem
+        .load_contribution_bytes(&ep_a.blob_ref)
+        .expect("unscoped blob lookup must still find scope A's intact copy");
+    assert_eq!(bytes_unscoped, shared_secret.as_bytes());
+    assert_eq!(mem.scope_counts(&scope_a).unwrap().contribution_blobs, 1);
+    assert_eq!(mem.scope_counts(&scope_b).unwrap().contribution_blobs, 0);
+}
+
+#[test]
+fn m8_non_finite_floats_are_sanitized_before_sqlite_and_recall() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let scope = test_scope("nan-float-guard");
+    let skey = scope_key(&scope);
+
+    // 1. Working memory with NaN / +Inf / -Inf importance must not violate NOT NULL constraints.
+    for bad_imp in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut wm = WorkingMemoryInput::new(&skey, "sess-nan", "Redis caches hot session data");
+        wm.importance = bad_imp;
+        let saved = mem.retain_working(wm).expect("working insert guards non-finite float");
+        assert!(saved.importance.is_finite());
+        assert!((0.0..=1.0).contains(&saved.importance));
+    }
+
+    // 2. Episodic memory, facts, and triples with NaN / ±INFINITY must bind finite values.
+    let mut ep_in = NewEpisodeInput::new(&skey, "Postgres stores durable ledger records");
+    ep_in.importance = f64::NAN;
+    let ep = mem
+        .insert_episode(ep_in)
+        .expect("episode insert guards NaN importance");
+    assert!(ep.importance.is_finite());
+    assert!((0.0..=1.0).contains(&ep.importance));
+
+    let fact = mem
+        .insert_fact(&skey, &ep.id, "Postgres", "stores", "ledger", f64::NAN)
+        .expect("fact insert guards NaN confidence");
+    assert!(fact.confidence.is_finite());
+    assert!((0.0..=1.0).contains(&fact.confidence));
+
+    let triple = mem
+        .insert_triple(&skey, &ep.id, "Postgres", "stores", "ledger", f64::INFINITY)
+        .expect("triple insert guards INFINITY weight");
+    assert!(triple.weight.is_finite());
+    assert!((0.0..=10.0).contains(&triple.weight));
+
+    // 3. Recall with NaN / non-finite options produces strictly finite scores.
+    let hits = mem
+        .recall(
+            &scope,
+            "Postgres ledger",
+            &RecallOptions {
+                top_k: 5,
+                rrf_k: f64::NAN,
+                mmr_lambda: f64::NAN,
+                near_duplicate_jaccard: Some(f64::NAN),
+                temporal_decay_days: f64::NEG_INFINITY,
+                min_vector_cosine: f64::NAN,
+                ..RecallOptions::default()
+            },
+        )
+        .expect("recall must tolerate non-finite options cleanly");
+    assert!(!hits.is_empty());
+    for hit in hits {
+        assert!(hit.score.is_finite(), "hit score must be finite: {hit:?}");
+        assert!(hit.rrf_score.is_finite());
+    }
 }

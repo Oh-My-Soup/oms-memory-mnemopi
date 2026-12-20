@@ -381,6 +381,17 @@ pub(crate) fn i64_to_u64(value: i64, field: &str) -> Result<u64, MnemopiError> {
         .map_err(|_| MnemopiError::Internal(format!("corrupt negative `{field}`: {value}")))
 }
 
+/// Guard against `NaN` / `±INFINITY` before clamping so SQLite `REAL NOT NULL` columns
+/// never receive a `NULL`-coerced float and recall arithmetic never poisons rankings.
+#[inline]
+pub(crate) fn sanitize_finite_f64(value: f64, default: f64, min: f64, max: f64) -> f64 {
+    if !value.is_finite() {
+        default
+    } else {
+        value.clamp(min, max)
+    }
+}
+
 /// Thread-safe SQLite WAL + FTS5 backing store for `oms-memory-mnemopi`.
 #[derive(Clone)]
 pub struct MnemopiStore {
@@ -576,13 +587,54 @@ impl MnemopiStore {
         let conn = self.lock()?;
         let row: Option<(String, Vec<u8>)> = conn
             .query_row(
-                "SELECT sha256_hex, bytes FROM contribution_blobs WHERE blob_ref = ?1",
+                "SELECT sha256_hex, bytes FROM contribution_blobs WHERE blob_ref = ?1 LIMIT 1",
                 params![blob_ref.as_str()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
         let (stored_hex, bytes) = row
             .ok_or_else(|| MnemopiError::NotFound(format!("contribution blob `{blob_ref}` not found")))?;
+        let actual_hex = hex::encode(Sha256::digest(&bytes));
+        if actual_hex != stored_hex {
+            return Err(MnemopiError::Internal(format!(
+                "contribution blob integrity mismatch for `{blob_ref}`"
+            )));
+        }
+        Ok(bytes)
+    }
+
+    /// Load the stored content bytes for a contribution `BlobRef` strictly scoped to `scope`,
+    /// validating its SHA-256 digest.
+    pub fn load_contribution_bytes_scoped(
+        &self,
+        scope: &ExecutionContextScope,
+        blob_ref: &BlobRef,
+    ) -> Result<Vec<u8>, MnemopiError> {
+        self.load_contribution_bytes_for_scope_key(&scope_key(scope), blob_ref)
+    }
+
+    /// Load the stored content bytes for a contribution `BlobRef` strictly scoped to `scope_key`,
+    /// validating its SHA-256 digest.
+    pub fn load_contribution_bytes_for_scope_key(
+        &self,
+        scope_key: &str,
+        blob_ref: &BlobRef,
+    ) -> Result<Vec<u8>, MnemopiError> {
+        let conn = self.lock()?;
+        let row: Option<(String, Vec<u8>)> = conn
+            .query_row(
+                "SELECT sha256_hex, bytes
+                 FROM contribution_blobs
+                 WHERE scope_key = ?1 AND blob_ref = ?2",
+                params![scope_key, blob_ref.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (stored_hex, bytes) = row.ok_or_else(|| {
+            MnemopiError::NotFound(format!(
+                "contribution blob `{blob_ref}` not found in scope `{scope_key}`"
+            ))
+        })?;
         let actual_hex = hex::encode(Sha256::digest(&bytes));
         if actual_hex != stored_hex {
             return Err(MnemopiError::Internal(format!(
@@ -822,7 +874,7 @@ pub(crate) fn insert_episode_conn(
     let created_at_ms = input.created_at_ms.unwrap_or_else(now_unix_ms);
     let created_i64 = u64_to_i64(created_at_ms, "created_at_ms")?;
     let placement = sanitize_memory_placement(input.placement);
-    let importance = input.importance.clamp(0.0, 1.0);
+    let importance = sanitize_finite_f64(input.importance, 0.5, 0.0, 1.0);
 
     let embedding = match input.embedding {
         Some(v) => normalize_vector(&v)
@@ -838,11 +890,11 @@ pub(crate) fn insert_episode_conn(
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
-        "INSERT OR REPLACE INTO contribution_blobs (blob_ref, scope_key, sha256_hex, bytes)
+        "INSERT OR IGNORE INTO contribution_blobs (scope_key, blob_ref, sha256_hex, bytes)
          VALUES (?1, ?2, ?3, ?4)",
         params![
-            blob_ref.as_str(),
             input.scope_key,
+            blob_ref.as_str(),
             content_digest.as_hex(),
             input.content.as_bytes(),
         ],
@@ -926,7 +978,7 @@ pub(crate) fn insert_fact_conn(
     created_at_ms: u64,
 ) -> Result<FactRecord, MnemopiError> {
     let created_i64 = u64_to_i64(created_at_ms, "created_at_ms")?;
-    let conf = confidence.clamp(0.0, 1.0);
+    let conf = sanitize_finite_f64(confidence, 0.8, 0.0, 1.0);
     conn.execute(
         "INSERT INTO facts (scope_key, episode_id, subject, predicate, object, confidence, created_at_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -957,7 +1009,7 @@ pub(crate) fn insert_triple_conn(
     created_at_ms: u64,
 ) -> Result<TripleRecord, MnemopiError> {
     let created_i64 = u64_to_i64(created_at_ms, "created_at_ms")?;
-    let w = weight.clamp(0.0, 10.0);
+    let w = sanitize_finite_f64(weight, 1.0, 0.0, 10.0);
     conn.execute(
         "INSERT INTO triples (scope_key, episode_id, subject, predicate, object, weight, created_at_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1154,13 +1206,16 @@ fn configure_and_init_schema(conn: &Connection, expect_wal: bool) -> Result<(), 
              ON retention_log(session_id, branch_id);
 
          CREATE TABLE IF NOT EXISTS contribution_blobs (
-             blob_ref    TEXT PRIMARY KEY,
              scope_key   TEXT NOT NULL,
+             blob_ref    TEXT NOT NULL,
              sha256_hex  TEXT NOT NULL,
-             bytes       BLOB NOT NULL
+             bytes       BLOB NOT NULL,
+             PRIMARY KEY (scope_key, blob_ref)
          );
          CREATE INDEX IF NOT EXISTS idx_blobs_scope
              ON contribution_blobs(scope_key);
+         CREATE INDEX IF NOT EXISTS idx_blobs_ref
+             ON contribution_blobs(blob_ref);
 
          CREATE TABLE IF NOT EXISTS deleted_scopes (
              scope_key      TEXT PRIMARY KEY,

@@ -5,8 +5,8 @@
 use crate::beliefs::{BeliefLedger, EpisodeBeliefStatus};
 use crate::db::{
     canonical_text, cosine_similarity, get_episode_conn, hash_ngram_embed, map_episode_row,
-    normalize_vector, now_unix_ms, tokenize_words, u64_to_i64, Episode, MnemopiError,
-    DEFAULT_EMBEDDING_DIM,
+    normalize_vector, now_unix_ms, sanitize_finite_f64, tokenize_words, u64_to_i64, Episode,
+    MnemopiError, DEFAULT_EMBEDDING_DIM,
 };
 use crate::rewards::{RewardLedger, WILSON_Z_95};
 use rusqlite::{params, Connection};
@@ -154,10 +154,16 @@ where
     if top_k == 0 || candidates.is_empty() {
         return Vec::new();
     }
-    let lambda = lambda.clamp(0.0, 1.0);
-    candidates.sort_by(|a, b| score_fn(b).total_cmp(&score_fn(a)));
+    let lambda = sanitize_finite_f64(lambda, DEFAULT_MMR_LAMBDA, 0.0, 1.0);
+    let near_duplicate_threshold = near_duplicate_threshold
+        .map(|t| sanitize_finite_f64(t, DEFAULT_NEAR_DUPLICATE_JACCARD, 0.0, 1.0));
+    let safe_score = |item: &T| -> f64 {
+        let s = score_fn(item);
+        if s.is_finite() { s } else { 0.0 }
+    };
+    candidates.sort_by(|a, b| safe_score(b).total_cmp(&safe_score(a)));
 
-    let max_score = score_fn(&candidates[0]).max(1e-12);
+    let max_score = safe_score(&candidates[0]).max(1e-12);
     let mut selected: Vec<T> = Vec::with_capacity(top_k.min(candidates.len()));
     let mut remaining = candidates;
 
@@ -168,9 +174,10 @@ where
         // Filter out near-duplicates of already-selected items when a threshold is configured.
         if let Some(thresh) = near_duplicate_threshold {
             remaining.retain(|cand| {
-                !selected
-                    .iter()
-                    .any(|prior| similarity_fn(cand, prior) > thresh)
+                !selected.iter().any(|prior| {
+                    let sim = sanitize_finite_f64(similarity_fn(cand, prior), 0.0, 0.0, 1.0);
+                    sim > thresh
+                })
             });
             if remaining.is_empty() {
                 break;
@@ -183,12 +190,12 @@ where
         for (idx, cand) in remaining.iter().enumerate() {
             let mut max_sim = 0.0_f64;
             for prior in &selected {
-                let sim = similarity_fn(cand, prior).clamp(0.0, 1.0);
+                let sim = sanitize_finite_f64(similarity_fn(cand, prior), 0.0, 0.0, 1.0);
                 if sim > max_sim {
                     max_sim = sim;
                 }
             }
-            let rel_norm = (score_fn(cand) / max_score).clamp(0.0, 1.0);
+            let rel_norm = sanitize_finite_f64(safe_score(cand) / max_score, 0.0, 0.0, 1.0);
             let mmr = lambda * rel_norm - (1.0 - lambda) * max_sim;
             if mmr > best_mmr {
                 best_mmr = mmr;
@@ -221,8 +228,9 @@ pub fn combine_voices_rrf(
         }
         let mut sorted = voice_hits.clone();
         sorted.sort_by(|a, b| {
-            b.raw_score
-                .total_cmp(&a.raw_score)
+            let sa = if a.raw_score.is_finite() { a.raw_score } else { 0.0 };
+            let sb = if b.raw_score.is_finite() { b.raw_score } else { 0.0 };
+            sb.total_cmp(&sa)
                 .then_with(|| a.episode_id.cmp(&b.episode_id))
         });
 
@@ -317,7 +325,8 @@ pub fn polyphonic_recall(
 
         // Ensure WILSON_Z_95 is kept consistent with reward entries.
         let _ = WILSON_Z_95;
-        let final_score = rrf_score * belief_factor * reward_mult;
+        let raw_final = rrf_score * belief_factor * reward_mult;
+        let final_score = if raw_final.is_finite() { raw_final } else { 0.0 };
 
         hydrated.push(RecallHit {
             episode,
@@ -423,6 +432,7 @@ pub fn vector_voice(
     query_embedding: Option<&[f32]>,
     min_cosine: f64,
 ) -> Result<Vec<VoiceHit>, MnemopiError> {
+    let min_cosine = sanitize_finite_f64(min_cosine, 0.05, -1.0, 1.0);
     let q_vec = match query_embedding {
         Some(v) => match normalize_vector(v) {
             Some(norm) => norm,
@@ -558,7 +568,8 @@ pub fn graph_voice(
         let subj_hit = entity_matches_seed(subj, &seeds);
         let obj_hit = entity_matches_seed(obj, &seeds);
         if subj_hit || obj_hit {
-            let score = 0.8 * weight.max(0.1);
+            let safe_weight = sanitize_finite_f64(*weight, 1.0, 0.1, 10.0);
+            let score = 0.8 * safe_weight;
             best_scores
                 .entry(ep_id.clone())
                 .and_modify(|s| *s = s.max(score))
@@ -600,7 +611,8 @@ pub fn graph_voice(
             if !from_subj && !from_obj {
                 continue;
             }
-            let score = (0.8 / (depth as f64)) * weight.max(0.1);
+            let safe_weight = sanitize_finite_f64(*weight, 1.0, 0.1, 10.0);
+            let score = (0.8 / (depth as f64)) * safe_weight;
             best_scores
                 .entry(ep_id.clone())
                 .and_modify(|s| *s = s.max(score))
@@ -679,7 +691,8 @@ pub fn fact_voice(
         if matched_fields == 0 {
             continue;
         }
-        let score = conf.clamp(0.1, 1.0) * f64::from(matched_fields);
+        let safe_conf = sanitize_finite_f64(conf, 0.8, 0.1, 1.0);
+        let score = safe_conf * f64::from(matched_fields);
         by_episode
             .entry(ep_id)
             .and_modify(|s| *s = s.max(score))
@@ -736,7 +749,8 @@ pub fn temporal_voice(
         let (episode_id, created_at_ms, importance) = row?;
         let age_ms = now_ms.saturating_sub(created_at_ms);
         let age_days = (age_ms as f64) / 86_400_000.0;
-        let score = (-age_days / tau).exp() * importance.max(0.05);
+        let safe_importance = sanitize_finite_f64(importance, 0.5, 0.05, 1.0);
+        let score = (-age_days / tau).exp() * safe_importance;
         hits.push(VoiceHit {
             episode_id,
             voice: PolyphonicVoice::Temporal,

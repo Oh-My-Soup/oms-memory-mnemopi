@@ -289,6 +289,15 @@ impl MnemopiMemorySystem {
         self.store.load_contribution_bytes(blob_ref)
     }
 
+    /// Load contribution payload bytes strictly within `scope` (enforcing cross-scope isolation).
+    pub fn load_contribution_bytes_scoped(
+        &self,
+        scope: &ExecutionContextScope,
+        blob_ref: &BlobRef,
+    ) -> Result<Vec<u8>, MnemopiError> {
+        self.store.load_contribution_bytes_scoped(scope, blob_ref)
+    }
+
     /// Check whether an `idempotency_key` has been retained via [`MemorySystem::retain_exchange`].
     pub fn is_retained(&self, idempotency_key: &IdempotencyKey) -> Result<bool, MnemopiError> {
         self.store.is_retained(idempotency_key)
@@ -337,7 +346,11 @@ impl MnemopiMemorySystem {
                 placement,
                 PromptRegion::TurnLocalRecall | PromptRegion::SessionStartMemory
             ));
-            let priority = (hit.score * 10_000.0).round() as i32;
+            let priority = if hit.score.is_finite() {
+                (hit.score * 10_000.0).round() as i32
+            } else {
+                0
+            };
             contributions.push(PromptContribution {
                 module_identity: self.identity.clone(),
                 contribution_id: format!("mnemopi:{}", hit.episode.id),
