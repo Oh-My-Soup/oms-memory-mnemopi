@@ -8,6 +8,7 @@ description = "Pure-Rust Mnemopi cognitive memory backend for OMS v2 (RFC-0001 v
 
 [dependencies]
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
+oms-mnemopi-kernel = { path = "../oms-engine/crates/oms-mnemopi-kernel" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
 async-trait = "0.1"
 hex = "0.4"

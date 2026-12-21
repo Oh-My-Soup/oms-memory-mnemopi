@@ -2,12 +2,36 @@
 //! (parity with `mnemopi/src/core/rewards.ts`).
 
 use crate::db::{i64_to_u64, now_unix_ms, u64_to_i64, MnemopiError};
+use oms_mnemopi_kernel::{RewardCounter, SCORE_SCALE};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// 95% two-sided normal quantile (`z = 1.96`) used in Wilson score intervals.
 pub const WILSON_Z_95: f64 = 1.96;
+
+/// Neutral Laplace prior helpful count (`Beta(1, 1)`) for verified kernel reward scoring.
+const KERNEL_PRIOR_HELPFUL: u64 = 1;
+/// Neutral Laplace prior total count (`Beta(1, 1)`) for verified kernel reward scoring.
+const KERNEL_PRIOR_TOTAL: u64 = 2;
+/// Conservative uncertainty penalty margin in basis points (`15.00%`) for kernel reward scoring.
+const KERNEL_SAFETY_MARGIN_BP: u64 = 1_500;
+
+/// Compute the Verus-verified conservative lower-bound reward score in basis points (`0..=10_000`)
+/// directly via [`oms_mnemopi_kernel::RewardCounter::conservative_reward_score_bp`].
+pub fn conservative_reward_score_bp(successes: u64, trials: u64) -> u64 {
+    let helpful = successes.min(trials);
+    let harmful = trials.saturating_sub(helpful);
+    let counter = RewardCounter::from_counts(helpful, harmful);
+    counter
+        .conservative_reward_score_bp(
+            KERNEL_PRIOR_HELPFUL,
+            KERNEL_PRIOR_TOTAL,
+            KERNEL_SAFETY_MARGIN_BP,
+        )
+        .unwrap_or(0)
+        .min(SCORE_SCALE)
+}
 
 /// Compute the Wilson Score Lower Bound for `successes` out of `trials` with z-score `z`.
 ///
@@ -56,7 +80,7 @@ pub fn reward_rerank_multiplier(successes: u64, trials: u64, z: f64) -> f64 {
     (1.0 + 0.75 * success_lb - 0.50 * failure_lb).clamp(0.25, 2.0)
 }
 
-/// Persisted reward record for an episode with derived Wilson score statistics.
+/// Persisted reward record for an episode with derived Wilson score & verified kernel statistics.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RewardEntry {
     pub episode_id: String,
@@ -66,6 +90,9 @@ pub struct RewardEntry {
     pub updated_at_ms: u64,
     pub wilson_lower: f64,
     pub multiplier: f64,
+    /// Verus-verified conservative lower-bound reward score in basis points (`0..=10_000`).
+    #[serde(default)]
+    pub conservative_score_bp: u64,
 }
 
 impl RewardEntry {
@@ -78,6 +105,7 @@ impl RewardEntry {
     ) -> Self {
         let wilson_lower = wilson_lower_bound(successes, trials, WILSON_Z_95);
         let multiplier = reward_rerank_multiplier(successes, trials, WILSON_Z_95);
+        let conservative_score_bp = conservative_reward_score_bp(successes, trials);
         Self {
             episode_id,
             scope_key,
@@ -86,6 +114,7 @@ impl RewardEntry {
             updated_at_ms,
             wilson_lower,
             multiplier,
+            conservative_score_bp,
         }
     }
 }
@@ -94,7 +123,8 @@ impl RewardEntry {
 pub struct RewardLedger;
 
 impl RewardLedger {
-    /// Record a binary outcome (`success = true` or `false`) for `episode_id`.
+    /// Record a binary outcome (`success = true` or `false`) for `episode_id` using the
+    /// Verus-verified non-wrapping [`oms_mnemopi_kernel::RewardCounter`].
     pub fn record_outcome(
         conn: &mut Connection,
         scope_key: &str,
@@ -109,32 +139,59 @@ impl RewardLedger {
         }
         let ts = now_ms.unwrap_or_else(now_unix_ms);
         let ts_i64 = u64_to_i64(ts, "updated_at_ms")?;
-        let inc_success: i64 = if success { 1 } else { 0 };
 
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT successes, trials FROM reward_ledger WHERE episode_id = ?1",
+                params![episode_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (prev_successes, prev_trials) = match existing {
+            Some((s, t)) => (
+                i64_to_u64(s, "successes")?,
+                i64_to_u64(t, "trials")?,
+            ),
+            None => (0, 0),
+        };
+
+        let prev_helpful = prev_successes.min(prev_trials);
+        let prev_harmful = prev_trials.saturating_sub(prev_helpful);
+        let mut counter = RewardCounter::from_counts(prev_helpful, prev_harmful);
+        if success {
+            counter.record_helpful().map_err(|e| {
+                MnemopiError::InvalidArgument(format!("reward counter overflow: {e:?}"))
+            })?;
+        } else {
+            counter.record_harmful().map_err(|e| {
+                MnemopiError::InvalidArgument(format!("reward counter overflow: {e:?}"))
+            })?;
+        }
+        let new_trials = counter.helpful.checked_add(counter.harmful).ok_or_else(|| {
+            MnemopiError::InvalidArgument("reward trials counter overflow".to_owned())
+        })?;
+        let new_succ_i64 = u64_to_i64(counter.helpful, "successes")?;
+        let new_trials_i64 = u64_to_i64(new_trials, "trials")?;
+
         tx.execute(
             "INSERT INTO reward_ledger (episode_id, scope_key, successes, trials, updated_at_ms)
-             VALUES (?1, ?2, ?3, 1, ?4)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(episode_id) DO UPDATE SET
                  scope_key = excluded.scope_key,
-                 successes = successes + excluded.successes,
-                 trials = trials + 1,
+                 successes = excluded.successes,
+                 trials = excluded.trials,
                  updated_at_ms = excluded.updated_at_ms",
-            params![episode_id, scope_key, inc_success, ts_i64],
-        )?;
-        let (succ_i64, trials_i64, updated_i64): (i64, i64, i64) = tx.query_row(
-            "SELECT successes, trials, updated_at_ms FROM reward_ledger WHERE episode_id = ?1",
-            params![episode_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            params![episode_id, scope_key, new_succ_i64, new_trials_i64, ts_i64],
         )?;
         tx.commit()?;
 
         Ok(RewardEntry::from_counts(
             episode_id.to_owned(),
             scope_key.to_owned(),
-            i64_to_u64(succ_i64, "successes")?,
-            i64_to_u64(trials_i64, "trials")?,
-            i64_to_u64(updated_i64, "updated_at_ms")?,
+            counter.helpful,
+            new_trials,
+            ts,
         ))
     }
 

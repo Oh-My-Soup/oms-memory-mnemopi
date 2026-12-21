@@ -9,6 +9,9 @@ use crate::db::{
     MnemopiError, DEFAULT_EMBEDDING_DIM,
 };
 use crate::rewards::{RewardLedger, WILSON_Z_95};
+use oms_mnemopi_kernel::{
+    DEFAULT_RRF_K, NUM_POLYPHONIC_VOICES, RRF_SCALE, SCORE_SCALE, fuse_five_voices, rrf_term,
+};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -210,17 +213,44 @@ where
     selected
 }
 
-/// Fuse hits from multiple retrieval voices using Reciprocal Rank Fusion (`1 / (k + rank)`).
+const ALL_VOICES: [PolyphonicVoice; NUM_POLYPHONIC_VOICES] = [
+    PolyphonicVoice::Fts,
+    PolyphonicVoice::Vector,
+    PolyphonicVoice::Graph,
+    PolyphonicVoice::Fact,
+    PolyphonicVoice::Temporal,
+];
+
+const fn voice_slot(voice: PolyphonicVoice) -> usize {
+    match voice {
+        PolyphonicVoice::Fts => 0,
+        PolyphonicVoice::Vector => 1,
+        PolyphonicVoice::Graph => 2,
+        PolyphonicVoice::Fact => 3,
+        PolyphonicVoice::Temporal => 4,
+    }
+}
+
+/// Fuse hits from up to 5 polyphonic retrieval voices (`FTS`, `Vector`, `Graph`, `Fact`,
+/// `Temporal`) via the Verus-verified [`oms_mnemopi_kernel::fuse_five_voices`] and
+/// [`oms_mnemopi_kernel::rrf_term`] Reciprocal Rank Fusion reducers.
 pub fn combine_voices_rrf(
     voices: &[Vec<VoiceHit>],
     rrf_k: f64,
 ) -> BTreeMap<String, (f64, BTreeMap<PolyphonicVoice, f64>)> {
-    let k = if rrf_k.is_finite() && rrf_k >= 0.0 {
-        rrf_k
+    let k_u64: u64 = if rrf_k.is_finite() && rrf_k >= 0.0 {
+        let rounded = rrf_k.round();
+        if rounded >= (u64::MAX as f64) {
+            u64::MAX
+        } else {
+            rounded as u64
+        }
     } else {
-        POLYPHONIC_RRF_K
+        DEFAULT_RRF_K
     };
-    let mut combined: BTreeMap<String, (f64, BTreeMap<PolyphonicVoice, f64>)> = BTreeMap::new();
+
+    let mut ranks_by_episode: BTreeMap<String, [Option<u64>; NUM_POLYPHONIC_VOICES]> =
+        BTreeMap::new();
 
     for voice_hits in voices {
         if voice_hits.is_empty() {
@@ -239,14 +269,32 @@ pub fn combine_voices_rrf(
             if !ranked.insert(hit.episode_id.clone()) {
                 continue;
             }
-            let rank = ranked.len() as f64;
-            let contribution = 1.0 / (k + rank);
-            let entry = combined
+            let rank_1based = u64::try_from(ranked.len()).unwrap_or(u64::MAX);
+            let slot = voice_slot(hit.voice);
+            let entry = ranks_by_episode
                 .entry(hit.episode_id)
-                .or_insert_with(|| (0.0, BTreeMap::new()));
-            entry.0 += contribution;
-            entry.1.insert(hit.voice, contribution);
+                .or_insert([None; NUM_POLYPHONIC_VOICES]);
+            entry[slot] = Some(match entry[slot] {
+                Some(prev) => prev.min(rank_1based),
+                None => rank_1based,
+            });
         }
+    }
+
+    let weights = [SCORE_SCALE; NUM_POLYPHONIC_VOICES];
+    let scale = RRF_SCALE as f64;
+    let mut combined: BTreeMap<String, (f64, BTreeMap<PolyphonicVoice, f64>)> = BTreeMap::new();
+
+    for (episode_id, ranks) in ranks_by_episode {
+        let fused_scaled = fuse_five_voices(weights, ranks, k_u64).unwrap_or(0);
+        let mut voice_scores = BTreeMap::new();
+        for (slot, &voice) in ALL_VOICES.iter().enumerate() {
+            if let Some(rank_1based) = ranks[slot] {
+                let term_scaled = rrf_term(weights[slot], k_u64, rank_1based).unwrap_or(0);
+                voice_scores.insert(voice, (term_scaled as f64) / scale);
+            }
+        }
+        combined.insert(episode_id, ((fused_scaled as f64) / scale, voice_scores));
     }
 
     combined

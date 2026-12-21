@@ -22,8 +22,8 @@ pub mod recall;
 pub mod rewards;
 
 pub use beliefs::{
-    BeliefAuthority, BeliefLedger, BeliefObservation, BeliefObserveOutcome, BeliefRecord,
-    BeliefStatus, EpisodeBeliefStatus,
+    subject_slot_hash, BeliefAuthority, BeliefLedger, BeliefObservation, BeliefObserveOutcome,
+    BeliefRecord, BeliefStatus, EpisodeBeliefStatus,
 };
 pub use consolidate::{
     consolidate, edit_memory, extract_relations_from_text, reflect, retain_working,
@@ -32,9 +32,9 @@ pub use consolidate::{
 };
 pub use db::{
     binary_hamming_similarity, canonical_text, cosine_similarity, decode_f32_blob,
-    encode_binary_sign_vector, encode_f32_blob, hash_ngram_embed, normalize_vector,
-    sanitize_memory_placement, scope_key, tokenize_words, Episode, FactRecord, MnemopiError,
-    MnemopiStore, NewEpisodeInput, ScopeTableCounts, TripleRecord, WorkingMemoryItem,
+    encode_binary_sign_vector, encode_f32_blob, extract_retention_payload_text, hash_ngram_embed,
+    normalize_vector, sanitize_memory_placement, scope_key, tokenize_words, Episode, FactRecord,
+    MnemopiError, MnemopiStore, NewEpisodeInput, ScopeTableCounts, TripleRecord, WorkingMemoryItem,
     DEFAULT_EMBEDDING_DIM,
 };
 pub use recall::{
@@ -44,8 +44,8 @@ pub use recall::{
     GRAPH_VOICE_MAX_DEPTH, GRAPH_VOICE_MAX_FRONTIER, POLYPHONIC_RRF_K, VOICE_MAX_RESULTS,
 };
 pub use rewards::{
-    reward_rerank_multiplier, wilson_lower_bound, wilson_upper_bound, RewardEntry, RewardLedger,
-    WILSON_Z_95,
+    conservative_reward_score_bp, reward_rerank_multiplier, wilson_lower_bound, wilson_upper_bound,
+    RewardEntry, RewardLedger, WILSON_Z_95,
 };
 
 use async_trait::async_trait;
@@ -298,6 +298,39 @@ impl MnemopiMemorySystem {
         self.store.load_contribution_bytes_scoped(scope, blob_ref)
     }
 
+    /// Validate that an incoming `RetentionRecord` is addressed to this memory backend
+    /// (`record.module_id == self.identity.module_id`), failing closed on mismatch (H13).
+    fn validate_retention_module(&self, record: &RetentionRecord) -> Result<(), SdkError> {
+        if record.module_id != self.identity.module_id {
+            return Err(SdkError::InvalidArgument(format!(
+                "retention record module_id `{}` does not match memory backend `{}`",
+                record.module_id, self.identity.module_id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Process an idempotent retention record together with its canonical exchange payload bytes
+    /// (H13 + H14), verifying `record.module_id`, validating `payload_ref` digest integrity, and
+    /// staging real extracted content into `working_memory` without fabricating placeholder prose.
+    pub async fn retain_exchange_with_payload(
+        &self,
+        record: RetentionRecord,
+        payload_bytes: &[u8],
+    ) -> Result<(), SdkError> {
+        self.validate_retention_module(&record)?;
+        let mem = self.clone();
+        let bytes = payload_bytes.to_vec();
+        tokio::task::spawn_blocking(move || {
+            mem.store
+                .record_retention_idempotent_with_payload(&record, Some(&bytes))
+                .map(|_| ())
+                .map_err(SdkError::from)
+        })
+        .await
+        .map_err(|e| SdkError::Internal(format!("mnemopi retain task failed: {e}")))?
+    }
+
     /// Check whether an `idempotency_key` has been retained via [`MemorySystem::retain_exchange`].
     pub fn is_retained(&self, idempotency_key: &IdempotencyKey) -> Result<bool, MnemopiError> {
         self.store.is_retained(idempotency_key)
@@ -394,6 +427,7 @@ impl MemorySystem for MnemopiMemorySystem {
     }
 
     async fn retain_exchange(&self, record: RetentionRecord) -> Result<(), SdkError> {
+        self.validate_retention_module(&record)?;
         let mem = self.clone();
         tokio::task::spawn_blocking(move || {
             mem.store

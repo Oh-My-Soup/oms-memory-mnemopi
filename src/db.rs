@@ -2,8 +2,8 @@
 //! embedder, and hard scope deletion for `oms-memory-mnemopi`.
 
 use oms_contracts::{
-    BlobRef, ContentDigest, ContractError, ExecutionContextScope, IdempotencyKey, PromptRegion,
-    RetentionRecord, SessionId,
+    BlobRef, CanonicalMessage, ContentBlock, ContentDigest, ContractError, ExecutionContextScope,
+    IdempotencyKey, PromptRegion, RetentionRecord, SessionId, ToolOutcome,
 };
 use oms_sdk::SdkError;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
@@ -392,6 +392,71 @@ pub(crate) fn sanitize_finite_f64(value: f64, default: f64, min: f64, max: f64) 
     }
 }
 
+/// Extract clean human-readable text (and optional message role) from canonical
+/// exchange payload bytes (`CanonicalMessage` JSON, JSON object with `content`/`text`/`summary`,
+/// or plain UTF-8 text). Returns `None` if no meaningful text is present so callers never
+/// fabricate bogus placeholder prose into `working_memory`.
+pub fn extract_retention_payload_text(bytes: &[u8]) -> Option<(String, Option<String>)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if let Ok(msg) = serde_json::from_slice::<CanonicalMessage>(bytes) {
+        let mut parts = Vec::new();
+        for block in &msg.content {
+            match block {
+                ContentBlock::Text { text } => {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_owned());
+                    }
+                }
+                ContentBlock::ToolResult(res) => {
+                    if let ToolOutcome::Completed { output } = &res.outcome {
+                        for cb in &output.content_blocks {
+                            if let ContentBlock::Text { text } = cb {
+                                let trimmed = text.trim();
+                                if !trimmed.is_empty() {
+                                    parts.push(trimmed.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !parts.is_empty() {
+            let role = format!("{:?}", msg.role).to_lowercase();
+            return Some((parts.join("\n"), Some(role)));
+        }
+        return None;
+    }
+
+    let utf8 = std::str::from_utf8(bytes).ok()?;
+    let trimmed = utf8.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(obj) = val.as_object() {
+            for key in ["content", "text", "summary"] {
+                if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+                    let s_trimmed = s.trim();
+                    if !s_trimmed.is_empty() {
+                        let role = obj
+                            .get("role")
+                            .and_then(|v| v.as_str())
+                            .map(|r| r.to_owned());
+                        return Some((s_trimmed.to_owned(), role));
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    Some((trimmed.to_owned(), None))
+}
+
 /// Thread-safe SQLite WAL + FTS5 backing store for `oms-memory-mnemopi`.
 #[derive(Clone)]
 pub struct MnemopiStore {
@@ -650,6 +715,34 @@ impl MnemopiStore {
         &self,
         record: &RetentionRecord,
     ) -> Result<bool, MnemopiError> {
+        self.record_retention_idempotent_with_payload(record, None)
+    }
+
+    /// Record a `RetentionRecord` idempotently by `idempotency_key`, optionally ingesting
+    /// the real canonical exchange `payload_bytes` into `contribution_blobs` and `working_memory`.
+    ///
+    /// - When `payload_bytes` is provided and `record.payload_ref` uses `blob:sha256:<hex>`,
+    ///   verifies the SHA-256 digest fail-closed before persisting.
+    /// - Never fabricates bogus placeholder prose into `working_memory` when real payload bytes
+    ///   are unavailable; stages `working_memory` only when real readable text can be extracted
+    ///   from `payload_bytes` or an already-stored scoped blob matching `record.payload_ref`.
+    pub fn record_retention_idempotent_with_payload(
+        &self,
+        record: &RetentionRecord,
+        payload_bytes: Option<&[u8]>,
+    ) -> Result<bool, MnemopiError> {
+        if let Some(bytes) = payload_bytes {
+            if let Some(expected_hex) = record.payload_ref.as_str().strip_prefix("blob:sha256:") {
+                let actual_hex = hex::encode(Sha256::digest(bytes));
+                if !actual_hex.eq_ignore_ascii_case(expected_hex) {
+                    return Err(MnemopiError::InvalidArgument(format!(
+                        "retention payload digest mismatch for `{}`: expected `{expected_hex}`, got `{actual_hex}`",
+                        record.payload_ref
+                    )));
+                }
+            }
+        }
+
         let session_scope = ExecutionContextScope::Session {
             session_id: record.session_id,
             branch_id: record.branch_id,
@@ -680,40 +773,91 @@ impl MnemopiStore {
                 now_i64,
             ],
         )?;
-        if changed > 0 {
-            // Also stage a lightweight working-memory record referencing this retained exchange.
-            let wm_id = format!("ret:{}", record.idempotency_key.as_str());
-            let content = format!(
-                "retained exchange {} payload {}",
-                record.exchange_entry_id,
-                record.payload_ref.as_str()
-            );
-            let emb = hash_ngram_embed(&content, DEFAULT_EMBEDDING_DIM);
-            let emb_blob = encode_f32_blob(&emb);
-            let bin_vec = encode_binary_sign_vector(&emb);
-            let meta = serde_json::json!({
-                "idempotency_key": record.idempotency_key.as_str(),
-                "exchange_entry_id": record.exchange_entry_id,
-                "payload_ref": record.payload_ref.as_str(),
-            });
+
+        // Resolve real payload bytes either from the caller or an existing scoped blob.
+        let effective_payload: Option<Vec<u8>> = if let Some(bytes) = payload_bytes {
+            let sha_hex = hex::encode(Sha256::digest(bytes));
             tx.execute(
-                "INSERT OR IGNORE INTO working_memory
-                    (id, scope_key, session_id, content, importance, created_at_ms, consolidated,
-                     placement, metadata_json, embedding_blob, binary_vec)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10)",
-                params![
-                    wm_id,
-                    skey,
-                    record.session_id.to_string(),
-                    content,
-                    0.5_f64,
-                    now_i64,
-                    region_to_db(PromptRegion::TurnLocalRecall),
-                    meta.to_string(),
-                    emb_blob,
-                    bin_vec,
-                ],
+                "INSERT OR IGNORE INTO contribution_blobs (scope_key, blob_ref, sha256_hex, bytes)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![skey, record.payload_ref.as_str(), sha_hex, bytes],
             )?;
+            Some(bytes.to_vec())
+        } else {
+            let row: Option<(String, Vec<u8>)> = tx
+                .query_row(
+                    "SELECT sha256_hex, bytes
+                     FROM contribution_blobs
+                     WHERE scope_key = ?1 AND blob_ref = ?2",
+                    params![skey, record.payload_ref.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match row {
+                Some((stored_hex, bytes)) => {
+                    let actual_hex = hex::encode(Sha256::digest(&bytes));
+                    if actual_hex == stored_hex {
+                        Some(bytes)
+                    } else {
+                        return Err(MnemopiError::Internal(format!(
+                            "contribution blob integrity mismatch for `{}`",
+                            record.payload_ref
+                        )));
+                    }
+                }
+                None => None,
+            }
+        };
+
+        if let Some(bytes) = effective_payload.as_deref() {
+            if let Some((content, role)) = extract_retention_payload_text(bytes) {
+                let wm_id = format!("ret:{}", record.idempotency_key.as_str());
+                let emb = hash_ngram_embed(&content, DEFAULT_EMBEDDING_DIM);
+                let emb_blob = encode_f32_blob(&emb);
+                let bin_vec = encode_binary_sign_vector(&emb);
+                let mut meta = serde_json::Map::new();
+                meta.insert(
+                    "idempotency_key".to_owned(),
+                    serde_json::Value::String(record.idempotency_key.as_str().to_owned()),
+                );
+                meta.insert(
+                    "exchange_entry_id".to_owned(),
+                    serde_json::Value::from(record.exchange_entry_id),
+                );
+                meta.insert(
+                    "module_id".to_owned(),
+                    serde_json::Value::String(record.module_id.as_str().to_owned()),
+                );
+                meta.insert(
+                    "payload_ref".to_owned(),
+                    serde_json::Value::String(record.payload_ref.as_str().to_owned()),
+                );
+                meta.insert("has_payload".to_owned(), serde_json::Value::Bool(true));
+                if let Some(r) = role {
+                    meta.insert("role".to_owned(), serde_json::Value::String(r));
+                }
+                tx.execute(
+                    "INSERT OR IGNORE INTO working_memory
+                        (id, scope_key, session_id, content, importance, created_at_ms, consolidated,
+                         placement, metadata_json, embedding_blob, binary_vec)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10)",
+                    params![
+                        wm_id,
+                        skey,
+                        record.session_id.to_string(),
+                        content,
+                        0.6_f64,
+                        now_i64,
+                        region_to_db(PromptRegion::TurnLocalRecall),
+                        serde_json::Value::Object(meta).to_string(),
+                        emb_blob,
+                        bin_vec,
+                    ],
+                )?;
+            }
+        }
+
+        if changed > 0 {
             tx.execute(
                 "DELETE FROM deleted_scopes WHERE scope_key = ?1",
                 params![skey],
@@ -1163,18 +1307,20 @@ fn configure_and_init_schema(conn: &Connection, expect_wal: bool) -> Result<(), 
              ON triples(episode_id);
 
          CREATE TABLE IF NOT EXISTS belief_ledger (
-             belief_id        TEXT PRIMARY KEY,
-             scope_key        TEXT NOT NULL,
-             claim_key        TEXT NOT NULL,
-             stance           TEXT NOT NULL,
-             evidence_digest  TEXT NOT NULL,
-             status           TEXT NOT NULL,
-             episode_id       TEXT NOT NULL,
-             surprise_score   REAL NOT NULL DEFAULT 0.0,
-             confidence       REAL NOT NULL DEFAULT 0.5,
-             authority        TEXT NOT NULL DEFAULT 'user',
-             is_correction    INTEGER NOT NULL DEFAULT 0,
-             created_at_ms    INTEGER NOT NULL
+             belief_id                 TEXT PRIMARY KEY,
+             scope_key                 TEXT NOT NULL,
+             claim_key                 TEXT NOT NULL,
+             stance                    TEXT NOT NULL,
+             evidence_digest           TEXT NOT NULL,
+             status                    TEXT NOT NULL,
+             superseded_by             TEXT,
+             supporting_episodes_json  TEXT NOT NULL DEFAULT '[]',
+             episode_id                TEXT NOT NULL,
+             surprise_score            REAL NOT NULL DEFAULT 0.0,
+             confidence                REAL NOT NULL DEFAULT 0.5,
+             authority                 TEXT NOT NULL DEFAULT 'user',
+             is_correction             INTEGER NOT NULL DEFAULT 0,
+             created_at_ms             INTEGER NOT NULL
          );
          CREATE INDEX IF NOT EXISTS idx_belief_scope_claim
              ON belief_ledger(scope_key, claim_key, status);
@@ -1222,6 +1368,77 @@ fn configure_and_init_schema(conn: &Connection, expect_wal: bool) -> Result<(), 
              scope_json     TEXT NOT NULL,
              deleted_at_ms  INTEGER NOT NULL
          );
+
+         COMMIT;",
+    )?;
+
+    // Idempotent H29 schema migration: ensure `superseded_by` and `supporting_episodes_json`
+    // exist on pre-existing DBs, normalize status casing, safely supersede any older duplicate
+    // active rows per `(scope_key, claim_key)`, and enforce the single-active-belief invariant
+    // via a partial unique index.
+    let existing_belief_cols: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(belief_ledger)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        cols
+    };
+    if !existing_belief_cols.iter().any(|c| c == "superseded_by") {
+        conn.execute("ALTER TABLE belief_ledger ADD COLUMN superseded_by TEXT", [])?;
+    }
+    if !existing_belief_cols
+        .iter()
+        .any(|c| c == "supporting_episodes_json")
+    {
+        conn.execute(
+            "ALTER TABLE belief_ledger ADD COLUMN supporting_episodes_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        )?;
+    }
+    conn.execute_batch(
+        "BEGIN IMMEDIATE;
+
+         UPDATE belief_ledger
+         SET status = 'Active'
+         WHERE lower(status) = 'active' AND status != 'Active';
+
+         UPDATE belief_ledger
+         SET status = 'Superseded'
+         WHERE lower(status) = 'superseded' AND status != 'Superseded';
+
+         UPDATE belief_ledger
+         SET status = 'Contradicted'
+         WHERE lower(status) = 'contradicted' AND status != 'Contradicted';
+
+         UPDATE belief_ledger
+         SET status = 'Superseded',
+             superseded_by = COALESCE(
+                 superseded_by,
+                 (SELECT k.belief_id
+                  FROM belief_ledger k
+                  WHERE k.scope_key = belief_ledger.scope_key
+                    AND k.claim_key = belief_ledger.claim_key
+                    AND lower(k.status) = 'active'
+                  ORDER BY k.created_at_ms DESC, k.rowid DESC
+                  LIMIT 1)
+             )
+         WHERE lower(status) = 'active'
+           AND EXISTS (
+               SELECT 1
+               FROM belief_ledger newer
+               WHERE newer.scope_key = belief_ledger.scope_key
+                 AND newer.claim_key = belief_ledger.claim_key
+                 AND lower(newer.status) = 'active'
+                 AND (
+                     newer.created_at_ms > belief_ledger.created_at_ms
+                     OR (newer.created_at_ms = belief_ledger.created_at_ms
+                         AND newer.rowid > belief_ledger.rowid)
+                 )
+           );
+
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_beliefs_single_active
+             ON belief_ledger(scope_key, claim_key)
+             WHERE lower(status) = 'active';
 
          COMMIT;",
     )?;

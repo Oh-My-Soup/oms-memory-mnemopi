@@ -493,7 +493,7 @@ pub fn edit_memory(
                 params![episode_id],
             )?;
             tx.execute(
-                "UPDATE belief_ledger SET status = ?1 WHERE episode_id = ?2 AND status = 'Active'",
+                "UPDATE belief_ledger SET status = ?1 WHERE episode_id = ?2 AND lower(status) = 'active'",
                 params![BeliefStatus::Superseded.as_str(), episode_id],
             )?;
             tx.commit()?;

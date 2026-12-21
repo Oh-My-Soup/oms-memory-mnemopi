@@ -1,11 +1,44 @@
 //! Belief ledger, contradiction detection, surprise scoring, and episode belief
 //! projection (parity with `mnemopi/src/core/beliefs.ts`).
 
-use crate::db::{canonical_text, now_unix_ms, u64_to_i64, MnemopiError};
+use crate::db::{canonical_text, now_unix_ms, sanitize_finite_f64, u64_to_i64, MnemopiError};
+use oms_mnemopi_kernel::{
+    BeliefEpoch as KernelBeliefEpoch, BeliefId as KernelBeliefId,
+    BeliefLedgerState as KernelBeliefLedger, BeliefStatus as KernelBeliefStatus, SubjectSlotHash,
+    MAX_CONFIDENCE_BP,
+};
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+
+/// Compute the deterministic 64-bit [`SubjectSlotHash`] for a normalized `(scope_key, claim_key)`
+/// belief slot used by the verified [`oms_mnemopi_kernel::BeliefLedgerState`] reducer.
+pub fn subject_slot_hash(scope_key: &str, claim_key: &str) -> SubjectSlotHash {
+    let mut hasher = Sha256::new();
+    hasher.update(scope_key.as_bytes());
+    hasher.update(b"\x00");
+    hasher.update(claim_key.as_bytes());
+    let digest = hasher.finalize();
+    SubjectSlotHash::new(u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]))
+}
+
+fn confidence_to_bp(confidence: f64) -> u16 {
+    let clamped = sanitize_finite_f64(confidence, 0.5, 0.0, 1.0);
+    let bp = (clamped * f64::from(MAX_CONFIDENCE_BP)).round();
+    (bp as u16).min(MAX_CONFIDENCE_BP)
+}
+
+fn kernel_status_to_db(status: KernelBeliefStatus) -> Result<BeliefStatus, MnemopiError> {
+    match status {
+        KernelBeliefStatus::Active => Ok(BeliefStatus::Active),
+        KernelBeliefStatus::Superseded { .. } => Ok(BeliefStatus::Superseded),
+        KernelBeliefStatus::Contradicted { .. } => Ok(BeliefStatus::Contradicted),
+        KernelBeliefStatus::Retracted { .. } => Ok(BeliefStatus::Superseded),
+    }
+}
 
 /// Lifecycle status of a claim recorded in `belief_ledger`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -144,6 +177,8 @@ pub struct BeliefRecord {
     pub stance: String,
     pub evidence_digest: String,
     pub status: BeliefStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
     pub episode_id: String,
     pub surprise_score: f64,
     pub confidence: f64,
@@ -193,9 +228,10 @@ impl BeliefLedger {
         let existing_active: Vec<BeliefRecord> = {
             let mut stmt = tx.prepare(
                 "SELECT belief_id, scope_key, claim_key, stance, evidence_digest, status,
-                        episode_id, surprise_score, confidence, authority, is_correction, created_at_ms
+                        superseded_by, episode_id, surprise_score, confidence, authority,
+                        is_correction, created_at_ms
                  FROM belief_ledger
-                 WHERE scope_key = ?1 AND claim_key = ?2 AND status = 'Active'
+                 WHERE scope_key = ?1 AND claim_key = ?2 AND lower(status) = 'active'
                  ORDER BY created_at_ms ASC, belief_id ASC",
             )?;
             let rows = stmt.query_map(params![obs.scope_key, claim_key], map_belief_row)?;
@@ -206,38 +242,95 @@ impl BeliefLedger {
             list
         };
 
-        let mut confirmation = false;
-        let mut prior_same_conf: Option<f64> = None;
-        let mut prior_conflict_conf: f64 = 0.0;
-        let mut conflicting_ids: Vec<String> = Vec::new();
-
+        // Drive the Verus-verified `oms_mnemopi_kernel::BeliefLedgerState` reducer to enforce
+        // monotonic IDs, bounded confidence basis points, causal ordering, and the Single Active
+        // Uncontested Slot Invariant for `(scope_key, claim_key)`.
+        let slot_hash = subject_slot_hash(&obs.scope_key, &claim_key);
+        let mut kernel = KernelBeliefLedger::new(KernelBeliefEpoch::new(0));
+        let mut seeded_ids: Vec<(String, KernelBeliefId)> = Vec::with_capacity(existing_active.len());
         for row in &existing_active {
+            let kid = kernel
+                .assert_superseding_belief(slot_hash, confidence_to_bp(row.confidence))
+                .map_err(|e| {
+                    MnemopiError::Internal(format!("mnemopi kernel belief seed failed: {e:?}"))
+                })?;
+            seeded_ids.push((row.belief_id.clone(), kid));
+        }
+
+        let mut confirmation = false;
+        let mut prior_same: Option<&BeliefRecord> = None;
+        let mut prior_conflict_conf: f64 = 0.0;
+        let mut conflicting_ids: Vec<(String, KernelBeliefId)> = Vec::new();
+
+        for (row, &(_, kid)) in existing_active.iter().zip(seeded_ids.iter()) {
             if row.stance == stance {
                 if row.evidence_digest != obs.evidence_digest || row.episode_id != obs.episode_id {
                     confirmation = true;
                 }
-                prior_same_conf = Some(prior_same_conf.map_or(row.confidence, |c| c.max(row.confidence)));
+                if prior_same.is_none_or(|prev| row.confidence >= prev.confidence) {
+                    prior_same = Some(row);
+                }
             } else {
                 prior_conflict_conf = prior_conflict_conf.max(row.confidence);
-                conflicting_ids.push(row.belief_id.clone());
+                conflicting_ids.push((row.belief_id.clone(), kid));
             }
         }
 
         let mut contradicted_belief_ids = Vec::new();
         let mut superseded_belief_ids = Vec::new();
 
-        let (surprise_score, new_confidence) = if !conflicting_ids.is_empty() {
+        let (belief, surprise_score) = if !conflicting_ids.is_empty() {
             // Conflict inside the same claim slot: surprise = prior_confidence * reliability.
             let surprise = prior_conflict_conf * rel;
-            let next_status = if obs.is_correction {
-                BeliefStatus::Superseded
+            let new_confidence = (0.5 * rel).clamp(0.0, 1.0);
+            let new_conf_bp = confidence_to_bp(new_confidence);
+
+            let active_target_kid = kernel
+                .active_belief_for_slot(slot_hash)
+                .map(|entry| entry.id);
+
+            let new_kid = if obs.is_correction {
+                kernel.assert_superseding_belief(slot_hash, new_conf_bp)
+            } else if let Some(target_kid) = active_target_kid {
+                kernel.assert_contradicting_belief(target_kid, slot_hash, new_conf_bp)
             } else {
-                BeliefStatus::Contradicted
-            };
-            for old_id in &conflicting_ids {
+                kernel.assert_superseding_belief(slot_hash, new_conf_bp)
+            }
+            .map_err(|e| {
+                MnemopiError::Internal(format!("mnemopi kernel belief revision failed: {e:?}"))
+            })?;
+
+            if !kernel.check_inv() {
+                return Err(MnemopiError::Internal(
+                    "mnemopi kernel belief ledger invariant check failed".to_owned(),
+                ));
+            }
+            let recallable = kernel.filter_recallable_belief_ids();
+            if recallable.len() != 1 || recallable[0] != new_kid {
+                return Err(MnemopiError::Internal(
+                    "mnemopi kernel single-active recall invariant violated".to_owned(),
+                ));
+            }
+
+            let belief_id = format!("bel_{}", uuid::Uuid::new_v4().simple());
+
+            // Transition prior active rows BEFORE inserting the new Active row so the
+            // SQLite `idx_beliefs_single_active` partial unique index holds atomically.
+            for (old_id, old_kid) in &conflicting_ids {
+                let kernel_entry = kernel.get_belief(*old_kid).ok_or_else(|| {
+                    MnemopiError::Internal("missing prior belief in kernel ledger".to_owned())
+                })?;
+                if !kernel_entry.status.is_suppressed() {
+                    return Err(MnemopiError::Internal(
+                        "conflicting prior belief was not suppressed by kernel".to_owned(),
+                    ));
+                }
+                let next_status = kernel_status_to_db(kernel_entry.status)?;
                 tx.execute(
-                    "UPDATE belief_ledger SET status = ?1 WHERE belief_id = ?2",
-                    params![next_status.as_str(), old_id],
+                    "UPDATE belief_ledger
+                     SET status = ?1, superseded_by = ?2
+                     WHERE belief_id = ?3",
+                    params![next_status.as_str(), belief_id, old_id],
                 )?;
                 if next_status == BeliefStatus::Superseded {
                     superseded_belief_ids.push(old_id.clone());
@@ -245,57 +338,205 @@ impl BeliefLedger {
                     contradicted_belief_ids.push(old_id.clone());
                 }
             }
-            (surprise, (0.5 * rel).clamp(0.0, 1.0))
-        } else if let Some(prev_conf) = prior_same_conf {
-            // Independent confirmation bounded confidence update (beliefs.ts line 189).
-            let updated = if confirmation {
-                (prev_conf + (1.0 - prev_conf) * rel * 0.3).clamp(0.0, 1.0)
-            } else {
-                prev_conf
-            };
-            (0.0, updated)
-        } else {
-            (0.0, (0.5 * rel).clamp(0.0, 1.0))
-        };
 
-        let belief_id = format!("bel_{}", uuid::Uuid::new_v4().simple());
-        tx.execute(
-            "INSERT INTO belief_ledger
-                (belief_id, scope_key, claim_key, stance, evidence_digest, status, episode_id,
-                 surprise_score, confidence, authority, is_correction, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![
-                belief_id,
-                obs.scope_key,
-                claim_key,
-                stance,
-                obs.evidence_digest,
-                BeliefStatus::Active.as_str(),
-                obs.episode_id,
-                surprise_score,
-                new_confidence,
-                obs.authority.as_str(),
-                i64::from(obs.is_correction),
-                created_i64,
-            ],
-        )?;
+            tx.execute(
+                "INSERT INTO belief_ledger
+                    (belief_id, scope_key, claim_key, stance, evidence_digest, status,
+                     superseded_by, episode_id, surprise_score, confidence, authority,
+                     is_correction, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    belief_id,
+                    obs.scope_key,
+                    claim_key,
+                    stance,
+                    obs.evidence_digest,
+                    BeliefStatus::Active.as_str(),
+                    obs.episode_id,
+                    surprise,
+                    new_confidence,
+                    obs.authority.as_str(),
+                    i64::from(obs.is_correction),
+                    created_i64,
+                ],
+            )?;
+
+            (
+                BeliefRecord {
+                    belief_id,
+                    scope_key: obs.scope_key,
+                    claim_key,
+                    stance,
+                    evidence_digest: obs.evidence_digest,
+                    status: BeliefStatus::Active,
+                    superseded_by: None,
+                    episode_id: obs.episode_id,
+                    surprise_score: surprise,
+                    confidence: new_confidence,
+                    authority: obs.authority,
+                    is_correction: obs.is_correction,
+                    created_at_ms,
+                },
+                surprise,
+            )
+        } else if let Some(prev) = prior_same {
+            // H29: Matching-stance confirmation reinforces the single active belief in place
+            // after validating the transition via the verified `oms_mnemopi_kernel` reducer,
+            // guaranteeing strictly ONE `Active` row per `(scope_key, claim_key)`.
+            let new_confidence = if confirmation {
+                (prev.confidence + (1.0 - prev.confidence) * rel * 0.3).clamp(0.0, 1.0)
+            } else {
+                prev.confidence
+            };
+            let new_conf_bp = confidence_to_bp(new_confidence);
+            let new_kid = kernel
+                .assert_superseding_belief(slot_hash, new_conf_bp)
+                .map_err(|e| {
+                    MnemopiError::Internal(format!(
+                        "mnemopi kernel confirmation transition failed: {e:?}"
+                    ))
+                })?;
+            if !kernel.check_inv() {
+                return Err(MnemopiError::Internal(
+                    "mnemopi kernel belief ledger invariant check failed".to_owned(),
+                ));
+            }
+            let recallable = kernel.filter_recallable_belief_ids();
+            if recallable.len() != 1 || recallable[0] != new_kid {
+                return Err(MnemopiError::Internal(
+                    "mnemopi kernel single-active confirmation invariant violated".to_owned(),
+                ));
+            }
+
+            let updated_created_ms = prev.created_at_ms.max(created_at_ms);
+            let updated_created_i64 = u64_to_i64(updated_created_ms, "created_at_ms")?;
+
+            // Track all supporting episode IDs (prior primary + prior supporting + new confirming
+            // episode) so all confirming episodes remain Active while active and are uniformly
+            // suppressed if this belief is later contradicted or superseded.
+            let prev_supporting_json: String = tx.query_row(
+                "SELECT supporting_episodes_json FROM belief_ledger WHERE belief_id = ?1",
+                params![prev.belief_id],
+                |r| r.get(0),
+            )?;
+            let mut supporting: Vec<String> =
+                serde_json::from_str(&prev_supporting_json).unwrap_or_default();
+            if !supporting.contains(&prev.episode_id) {
+                supporting.push(prev.episode_id.clone());
+            }
+            if !supporting.contains(&obs.episode_id) {
+                supporting.push(obs.episode_id.clone());
+            }
+            let supporting_json = serde_json::to_string(&supporting)?;
+
+            // Reinforce the existing active row in place (preserving single-active invariant).
+            tx.execute(
+                "UPDATE belief_ledger
+                 SET evidence_digest = ?1,
+                     episode_id = ?2,
+                     supporting_episodes_json = ?3,
+                     confidence = ?4,
+                     authority = ?5,
+                     is_correction = ?6,
+                     created_at_ms = ?7,
+                     status = 'Active',
+                     superseded_by = NULL
+                 WHERE belief_id = ?8",
+                params![
+                    obs.evidence_digest,
+                    obs.episode_id,
+                    supporting_json,
+                    new_confidence,
+                    obs.authority.as_str(),
+                    i64::from(obs.is_correction),
+                    updated_created_i64,
+                    prev.belief_id,
+                ],
+            )?;
+
+            (
+                BeliefRecord {
+                    belief_id: prev.belief_id.clone(),
+                    scope_key: obs.scope_key,
+                    claim_key,
+                    stance,
+                    evidence_digest: obs.evidence_digest,
+                    status: BeliefStatus::Active,
+                    superseded_by: None,
+                    episode_id: obs.episode_id,
+                    surprise_score: 0.0,
+                    confidence: new_confidence,
+                    authority: obs.authority,
+                    is_correction: obs.is_correction,
+                    created_at_ms: updated_created_ms,
+                },
+                0.0,
+            )
+        } else {
+            // Fresh belief assertion for an empty claim slot.
+            let new_confidence = (0.5 * rel).clamp(0.0, 1.0);
+            let new_conf_bp = confidence_to_bp(new_confidence);
+            let new_kid = kernel
+                .assert_superseding_belief(slot_hash, new_conf_bp)
+                .map_err(|e| {
+                    MnemopiError::Internal(format!("mnemopi kernel belief insert failed: {e:?}"))
+                })?;
+            if !kernel.check_inv() {
+                return Err(MnemopiError::Internal(
+                    "mnemopi kernel belief ledger invariant check failed".to_owned(),
+                ));
+            }
+            let recallable = kernel.filter_recallable_belief_ids();
+            if recallable.len() != 1 || recallable[0] != new_kid {
+                return Err(MnemopiError::Internal(
+                    "mnemopi kernel single-active insert invariant violated".to_owned(),
+                ));
+            }
+
+            let belief_id = format!("bel_{}", uuid::Uuid::new_v4().simple());
+            tx.execute(
+                "INSERT INTO belief_ledger
+                    (belief_id, scope_key, claim_key, stance, evidence_digest, status,
+                     superseded_by, episode_id, surprise_score, confidence, authority,
+                     is_correction, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    belief_id,
+                    obs.scope_key,
+                    claim_key,
+                    stance,
+                    obs.evidence_digest,
+                    BeliefStatus::Active.as_str(),
+                    obs.episode_id,
+                    0.0_f64,
+                    new_confidence,
+                    obs.authority.as_str(),
+                    i64::from(obs.is_correction),
+                    created_i64,
+                ],
+            )?;
+
+            (
+                BeliefRecord {
+                    belief_id,
+                    scope_key: obs.scope_key,
+                    claim_key,
+                    stance,
+                    evidence_digest: obs.evidence_digest,
+                    status: BeliefStatus::Active,
+                    superseded_by: None,
+                    episode_id: obs.episode_id,
+                    surprise_score: 0.0,
+                    confidence: new_confidence,
+                    authority: obs.authority,
+                    is_correction: obs.is_correction,
+                    created_at_ms,
+                },
+                0.0,
+            )
+        };
 
         tx.commit()?;
-
-        let belief = BeliefRecord {
-            belief_id,
-            scope_key: obs.scope_key,
-            claim_key,
-            stance,
-            evidence_digest: obs.evidence_digest,
-            status: BeliefStatus::Active,
-            episode_id: obs.episode_id,
-            surprise_score,
-            confidence: new_confidence,
-            authority: obs.authority,
-            is_correction: obs.is_correction,
-            created_at_ms,
-        };
 
         Ok(BeliefObserveOutcome {
             belief,
@@ -332,16 +573,27 @@ impl BeliefLedger {
             return Ok(out);
         }
         let mut stmt = conn.prepare(
-            "SELECT episode_id, status FROM belief_ledger WHERE scope_key = ?1",
+            "SELECT episode_id, supporting_episodes_json, status
+             FROM belief_ledger
+             WHERE scope_key = ?1",
         )?;
         let mut by_episode: BTreeMap<String, Vec<BeliefStatus>> = BTreeMap::new();
         let rows = stmt.query_map(params![scope_key], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         })?;
         for row in rows {
-            let (ep_id, status_str) = row?;
+            let (ep_id, supporting_json, status_str) = row?;
             let status = BeliefStatus::parse(&status_str)?;
             by_episode.entry(ep_id).or_default().push(status);
+            if let Ok(extra_eps) = serde_json::from_str::<Vec<String>>(&supporting_json) {
+                for sup_ep in extra_eps {
+                    by_episode.entry(sup_ep).or_default().push(status);
+                }
+            }
         }
 
         for ep_id in episode_ids {
@@ -371,7 +623,8 @@ impl BeliefLedger {
     ) -> Result<Vec<BeliefRecord>, MnemopiError> {
         let mut stmt = conn.prepare(
             "SELECT belief_id, scope_key, claim_key, stance, evidence_digest, status,
-                    episode_id, surprise_score, confidence, authority, is_correction, created_at_ms
+                    superseded_by, episode_id, surprise_score, confidence, authority,
+                    is_correction, created_at_ms
              FROM belief_ledger
              WHERE scope_key = ?1
              ORDER BY created_at_ms ASC, belief_id ASC",
@@ -391,9 +644,10 @@ impl BeliefLedger {
     ) -> Result<Vec<BeliefRecord>, MnemopiError> {
         let mut stmt = conn.prepare(
             "SELECT belief_id, scope_key, claim_key, stance, evidence_digest, status,
-                    episode_id, surprise_score, confidence, authority, is_correction, created_at_ms
+                    superseded_by, episode_id, surprise_score, confidence, authority,
+                    is_correction, created_at_ms
              FROM belief_ledger
-             WHERE scope_key = ?1 AND status = 'Active'
+             WHERE scope_key = ?1 AND lower(status) = 'active'
              ORDER BY confidence DESC, created_at_ms DESC, belief_id ASC",
         )?;
         let rows = stmt.query_map(params![scope_key], map_belief_row)?;
@@ -412,8 +666,8 @@ fn map_belief_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BeliefRecord> {
         "Superseded" | "superseded" => BeliefStatus::Superseded,
         _ => BeliefStatus::Contradicted,
     };
-    let authority_str: String = r.get(9)?;
-    let is_corr: i64 = r.get(10)?;
+    let authority_str: String = r.get(10)?;
+    let is_corr: i64 = r.get(11)?;
     Ok(BeliefRecord {
         belief_id: r.get(0)?,
         scope_key: r.get(1)?,
@@ -421,11 +675,12 @@ fn map_belief_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BeliefRecord> {
         stance: r.get(3)?,
         evidence_digest: r.get(4)?,
         status,
-        episode_id: r.get(6)?,
-        surprise_score: r.get(7)?,
-        confidence: r.get(8)?,
+        superseded_by: r.get(6)?,
+        episode_id: r.get(7)?,
+        surprise_score: r.get(8)?,
+        confidence: r.get(9)?,
         authority: BeliefAuthority::parse(&authority_str),
         is_correction: is_corr != 0,
-        created_at_ms: u64::try_from(r.get::<_, i64>(11)?).unwrap_or(0),
+        created_at_ms: u64::try_from(r.get::<_, i64>(12)?).unwrap_or(0),
     })
 }

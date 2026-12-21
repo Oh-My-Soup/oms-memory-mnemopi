@@ -1,16 +1,18 @@
 //! Comprehensive verification suite for `oms-memory-mnemopi` (RFC-0001 v5 §4.4 Slot 2, §7 Phase 2).
 
 use oms_contracts::{
-    BlobRef, BranchId, ContentDigest, ExecutionContextScope, IdempotencyKey, ModuleId,
-    ModuleManifest, PromptRegion, RetentionRecord, RetentionStatus, SessionId,
+    BlobRef, BranchId, CanonicalMessage, ContentBlock, ContentDigest, ExecutionContextScope,
+    IdempotencyKey, MessageRole, ModuleId, ModuleManifest, PromptRegion, RetentionRecord,
+    RetentionStatus, SessionId, TurnId,
 };
 use oms_memory_mnemopi::{
-    extract_relations_from_text, jaccard_similarity, mmr_rerank, scope_key, wilson_lower_bound,
-    BeliefAuthority, BeliefObservation, BeliefStatus, EpisodeBeliefStatus, MemoryEditOp,
-    MnemopiError, MnemopiMemorySystem, NewEpisodeInput, PolyphonicVoice, RecallOptions,
+    combine_voices_rrf, conservative_reward_score_bp, extract_relations_from_text,
+    jaccard_similarity, mmr_rerank, scope_key, wilson_lower_bound, BeliefAuthority,
+    BeliefObservation, BeliefStatus, EpisodeBeliefStatus, MemoryEditOp, MnemopiError,
+    MnemopiMemorySystem, NewEpisodeInput, PolyphonicVoice, RecallOptions, VoiceHit,
     WorkingMemoryInput, WILSON_Z_95,
 };
-use oms_sdk::MemorySystem;
+use oms_sdk::{MemorySystem, SdkError};
 
 fn test_scope(label: &str) -> ExecutionContextScope {
     ExecutionContextScope::Project {
@@ -824,4 +826,362 @@ fn m8_non_finite_floats_are_sanitized_before_sqlite_and_recall() {
         assert!(hit.score.is_finite(), "hit score must be finite: {hit:?}");
         assert!(hit.rrf_score.is_finite());
     }
+}
+
+#[test]
+fn h29_h30_single_active_belief_invariant_migration_and_kernel_wiring() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let scope = test_scope("h29-single-active-belief");
+    let skey = scope_key(&scope);
+
+    let ep1 = mem
+        .insert_episode(NewEpisodeInput::new(&skey, "Primary database is PostgreSQL"))
+        .expect("insert ep1");
+    let ep2 = mem
+        .insert_episode(NewEpisodeInput::new(
+            &skey,
+            "Confirmed primary database is PostgreSQL",
+        ))
+        .expect("insert ep2");
+    let ep3 = mem
+        .insert_episode(NewEpisodeInput::new(
+            &skey,
+            "Migrated primary database to CockroachDB",
+        ))
+        .expect("insert ep3");
+
+    // 1. Observe the exact same (scope_key, claim_key, stance) TWICE from distinct episodes!
+    let obs1 = mem
+        .observe_belief(BeliefObservation::new(
+            &skey,
+            "primary_db:engine",
+            "PostgreSQL",
+            &ep1.id,
+        ))
+        .expect("observe 1");
+    let obs2 = mem
+        .observe_belief(BeliefObservation::new(
+            &skey,
+            "primary_db:engine",
+            "PostgreSQL",
+            &ep2.id,
+        ))
+        .expect("observe 2 confirmation");
+
+    assert!(obs2.confirmation, "second observation must be a confirmation");
+    assert!(
+        obs2.belief.confidence > obs1.belief.confidence,
+        "confirmation must reinforce confidence: {} > {}",
+        obs2.belief.confidence,
+        obs1.belief.confidence
+    );
+    assert!(obs2.contradicted_belief_ids.is_empty());
+    assert!(obs2.superseded_belief_ids.is_empty());
+    assert_eq!(obs2.belief.status, BeliefStatus::Active);
+
+    // Strictly ONE Active row in SQLite for (scope_key, claim_key)!
+    let all_after_confirm = mem.list_beliefs(&skey).expect("list beliefs");
+    let active_after_confirm: Vec<_> = all_after_confirm
+        .iter()
+        .filter(|b| b.status == BeliefStatus::Active)
+        .collect();
+    assert_eq!(
+        active_after_confirm.len(),
+        1,
+        "H29: matching-stance confirmation must leave strictly 1 Active belief row; got {active_after_confirm:?}"
+    );
+
+    // 2. Partial unique index `idx_beliefs_single_active` MUST reject raw duplicate Active rows!
+    {
+        let conn = mem.store().lock().expect("lock sqlite");
+        for bad_status in ["Active", "active"] {
+            let dup_err = conn.execute(
+                "INSERT INTO belief_ledger
+                    (belief_id, scope_key, claim_key, stance, evidence_digest, status,
+                     episode_id, surprise_score, confidence, authority, is_correction, created_at_ms)
+                 VALUES (?1, ?2, ?3, 'postgresql', 'dup_digest', ?4, ?5, 0.0, 0.8, 'user', 0, 9999)",
+                rusqlite::params![
+                    format!("bel_raw_dup_{bad_status}"),
+                    skey,
+                    "primary_db:engine",
+                    bad_status,
+                    ep2.id
+                ],
+            );
+            assert!(
+                dup_err.is_err(),
+                "idx_beliefs_single_active must reject duplicate `{bad_status}` row"
+            );
+        }
+    }
+
+    // 3. Contradiction replaces the single Active row cleanly and records `superseded_by`.
+    let obs3 = mem
+        .observe_belief(BeliefObservation::new(
+            &skey,
+            "primary_db:engine",
+            "CockroachDB",
+            &ep3.id,
+        ))
+        .expect("observe contradiction");
+    assert_eq!(obs3.contradicted_belief_ids, vec![obs2.belief.belief_id.clone()]);
+    let beliefs_final = mem.list_beliefs(&skey).expect("list final beliefs");
+    let active_final: Vec<_> = beliefs_final
+        .iter()
+        .filter(|b| b.status == BeliefStatus::Active)
+        .collect();
+    assert_eq!(active_final.len(), 1);
+    assert_eq!(active_final[0].belief_id, obs3.belief.belief_id);
+    let contradicted_row = beliefs_final
+        .iter()
+        .find(|b| b.belief_id == obs2.belief.belief_id)
+        .unwrap();
+    assert_eq!(contradicted_row.status, BeliefStatus::Contradicted);
+    assert_eq!(
+        contradicted_row.superseded_by.as_deref(),
+        Some(obs3.belief.belief_id.as_str())
+    );
+    // Both original episode `ep1` and confirming episode `ep2` are suppressed after contradiction,
+    // while `ep3` remains recalled!
+    let post_contra_hits = mem
+        .recall(
+            &scope,
+            "primary database",
+            &RecallOptions {
+                top_k: 5,
+                near_duplicate_jaccard: None,
+                ..RecallOptions::default()
+            },
+        )
+        .expect("recall after contradiction of confirmed belief");
+    let post_contra_ids: Vec<&str> = post_contra_hits
+        .iter()
+        .map(|h| h.episode.id.as_str())
+        .collect();
+    assert!(!post_contra_ids.contains(&ep1.id.as_str()));
+    assert!(!post_contra_ids.contains(&ep2.id.as_str()));
+    assert_eq!(post_contra_ids, vec![ep3.id.as_str()]);
+
+    // 4. Legacy DB migration safely deduplicates pre-existing duplicate active rows BEFORE
+    //    creating `idx_beliefs_single_active`.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "oms-mnemopi-h29-mig-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+    let db_path = tmp_dir.join("legacy.sqlite3");
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).expect("open legacy sqlite");
+        raw_conn
+            .execute_batch(
+                "CREATE TABLE belief_ledger (
+                     belief_id        TEXT PRIMARY KEY,
+                     scope_key        TEXT NOT NULL,
+                     claim_key        TEXT NOT NULL,
+                     stance           TEXT NOT NULL,
+                     evidence_digest  TEXT NOT NULL,
+                     status           TEXT NOT NULL,
+                     episode_id       TEXT NOT NULL,
+                     surprise_score   REAL NOT NULL DEFAULT 0.0,
+                     confidence       REAL NOT NULL DEFAULT 0.5,
+                     authority        TEXT NOT NULL DEFAULT 'user',
+                     is_correction    INTEGER NOT NULL DEFAULT 0,
+                     created_at_ms    INTEGER NOT NULL
+                 );
+                 INSERT INTO belief_ledger VALUES
+                     ('bel_old_1', 'scope_mig', 'db:engine', 'postgres', 'd1', 'Active', 'ep1', 0.0, 0.5, 'user', 0, 1000),
+                     ('bel_old_2', 'scope_mig', 'db:engine', 'postgres', 'd2', 'active', 'ep2', 0.0, 0.65, 'user', 0, 2000),
+                     ('bel_newest', 'scope_mig', 'db:engine', 'postgres', 'd3', 'Active', 'ep3', 0.0, 0.8, 'user', 0, 3000);",
+            )
+            .expect("seed legacy duplicate active rows");
+    }
+
+    let migrated = MnemopiMemorySystem::open(&db_path).expect("open & migrate legacy DB");
+    let mig_beliefs = migrated.list_beliefs("scope_mig").expect("list migrated");
+    assert_eq!(mig_beliefs.len(), 3);
+    let mig_active: Vec<_> = mig_beliefs
+        .iter()
+        .filter(|b| b.status == BeliefStatus::Active)
+        .collect();
+    assert_eq!(mig_active.len(), 1);
+    assert_eq!(mig_active[0].belief_id, "bel_newest");
+    for old_id in ["bel_old_1", "bel_old_2"] {
+        let row = mig_beliefs.iter().find(|b| b.belief_id == old_id).unwrap();
+        assert_eq!(row.status, BeliefStatus::Superseded);
+        assert_eq!(row.superseded_by.as_deref(), Some("bel_newest"));
+    }
+
+    drop(migrated);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 5. Verify `oms-mnemopi-kernel` reward conservative score & 5-voice RRF integration.
+    let bp_good = conservative_reward_score_bp(10, 10);
+    let bp_bad = conservative_reward_score_bp(0, 10);
+    assert!(bp_good > bp_bad && bp_good <= 10_000);
+    let fused = combine_voices_rrf(
+        &[
+            vec![VoiceHit {
+                episode_id: "ep_x".to_owned(),
+                voice: PolyphonicVoice::Fts,
+                raw_score: 1.0,
+            }],
+            vec![VoiceHit {
+                episode_id: "ep_x".to_owned(),
+                voice: PolyphonicVoice::Vector,
+                raw_score: 0.9,
+            }],
+        ],
+        60.0,
+    );
+    let expected_scaled = oms_mnemopi_kernel::fuse_five_voices(
+        [oms_mnemopi_kernel::SCORE_SCALE; 5],
+        [Some(1), Some(1), None, None, None],
+        60,
+    )
+    .expect("kernel rrf");
+    assert_eq!(
+        fused["ep_x"].0,
+        (expected_scaled as f64) / (oms_mnemopi_kernel::RRF_SCALE as f64)
+    );
+}
+
+#[tokio::test]
+async fn h13_h14_retain_exchange_rejects_mismatched_module_and_ingests_real_payload() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let session_id = SessionId::new(404);
+    let branch_id = BranchId::new(1);
+    let scope = ExecutionContextScope::Session {
+        session_id,
+        branch_id,
+    };
+
+    // 1. H13: Mismatched `record.module_id` MUST be rejected fail-closed!
+    let wrong_key = IdempotencyKey::new("exchange:99:oms/memory-local").unwrap();
+    let wrong_record = RetentionRecord {
+        idempotency_key: wrong_key.clone(),
+        exchange_entry_id: 99,
+        module_id: ModuleId::new("oms/memory-local").unwrap(),
+        session_id,
+        branch_id,
+        status: RetentionStatus::RetentionRequested,
+        payload_ref: BlobRef::new(
+            "blob:sha256:0000000000000000000000000000000000000000000000000000000000000099",
+        )
+        .unwrap(),
+        created_at_unix_ms: 1_750_000_000_000,
+        acknowledged_at_unix_ms: None,
+    };
+    let err1 = mem
+        .retain_exchange(wrong_record.clone())
+        .await
+        .expect_err("mismatched module_id must fail closed");
+    assert!(matches!(err1, SdkError::InvalidArgument(_)), "{err1:?}");
+    let err2 = mem
+        .retain_exchange_with_payload(wrong_record, b"hello")
+        .await
+        .expect_err("mismatched module_id with payload must fail closed");
+    assert!(matches!(err2, SdkError::InvalidArgument(_)), "{err2:?}");
+    assert!(!mem.is_retained(&wrong_key).unwrap());
+    assert_eq!(mem.retention_count(session_id).unwrap(), 0);
+
+    // 2. H14: Metadata-only `retain_exchange` must NOT fabricate placeholder prose in working_memory!
+    let meta_only_key = IdempotencyKey::new("exchange:1:oms/memory-mnemopi").unwrap();
+    let meta_only_record = RetentionRecord {
+        idempotency_key: meta_only_key.clone(),
+        exchange_entry_id: 1,
+        module_id: ModuleId::new("oms/memory-mnemopi").unwrap(),
+        session_id,
+        branch_id,
+        status: RetentionStatus::RetentionRequested,
+        payload_ref: BlobRef::new(
+            "blob:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        )
+        .unwrap(),
+        created_at_unix_ms: 1_750_000_000_100,
+        acknowledged_at_unix_ms: None,
+    };
+    mem.retain_exchange(meta_only_record)
+        .await
+        .expect("valid metadata-only retain_exchange");
+    assert!(mem.is_retained(&meta_only_key).unwrap());
+    assert_eq!(
+        mem.scope_counts(&scope).unwrap().working_memory,
+        0,
+        "H14: metadata-only retain_exchange must not fabricate bogus placeholder prose in working_memory"
+    );
+
+    // 3. H14: `retain_exchange_with_payload` verifies digest & ingests real CanonicalMessage content!
+    let canonical_msg = CanonicalMessage {
+        entry_id: 2,
+        parent_entry_id: Some(1),
+        turn_id: TurnId::new(2),
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: "AuroraGateway uses ValkeyCluster".to_owned(),
+        }],
+        created_at_unix_ms: 1_750_000_000_200,
+        injection_receipts: Vec::new(),
+    };
+    let payload_bytes = serde_json::to_vec(&canonical_msg).expect("serialize canonical message");
+    let digest = ContentDigest::sha256_of(&payload_bytes);
+    let payload_ref = BlobRef::new(format!("blob:sha256:{}", digest.as_hex())).unwrap();
+    let payload_key = IdempotencyKey::new("exchange:2:oms/memory-mnemopi").unwrap();
+
+    // Tampered digest fails closed!
+    let bad_digest_record = RetentionRecord {
+        idempotency_key: payload_key.clone(),
+        exchange_entry_id: 2,
+        module_id: ModuleId::new("oms/memory-mnemopi").unwrap(),
+        session_id,
+        branch_id,
+        status: RetentionStatus::RetentionRequested,
+        payload_ref: BlobRef::new(
+            "blob:sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        )
+        .unwrap(),
+        created_at_unix_ms: 1_750_000_000_200,
+        acknowledged_at_unix_ms: None,
+    };
+    let bad_digest_err = mem
+        .retain_exchange_with_payload(bad_digest_record, &payload_bytes)
+        .await
+        .expect_err("payload digest mismatch must fail closed");
+    assert!(
+        matches!(bad_digest_err, SdkError::InvalidArgument(_)),
+        "{bad_digest_err:?}"
+    );
+
+    // Valid canonical payload ingests idempotently and consolidates into recallable episodic memory!
+    let good_record = RetentionRecord {
+        idempotency_key: payload_key.clone(),
+        exchange_entry_id: 2,
+        module_id: ModuleId::new("oms/memory-mnemopi").unwrap(),
+        session_id,
+        branch_id,
+        status: RetentionStatus::RetentionRequested,
+        payload_ref,
+        created_at_unix_ms: 1_750_000_000_200,
+        acknowledged_at_unix_ms: None,
+    };
+    mem.retain_exchange_with_payload(good_record.clone(), &payload_bytes)
+        .await
+        .expect("retain_exchange_with_payload");
+    mem.retain_exchange_with_payload(good_record, &payload_bytes)
+        .await
+        .expect("idempotent duplicate retain_exchange_with_payload");
+
+    assert_eq!(mem.scope_counts(&scope).unwrap().working_memory, 1);
+    let report = mem.consolidate(&scope).expect("consolidate retained exchange");
+    assert_eq!(report.promoted_episode_ids.len(), 1);
+    assert_eq!(report.extracted_facts, 1);
+
+    let hits = mem
+        .recall(&scope, "AuroraGateway ValkeyCluster", &RecallOptions::default())
+        .expect("recall retained canonical content");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].episode.content, "AuroraGateway uses ValkeyCluster");
+    assert!(
+        !hits[0].episode.content.contains("retained exchange"),
+        "must never contain fabricated placeholder prose"
+    );
 }
