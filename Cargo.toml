@@ -3,8 +3,9 @@ name = "oms-memory-mnemopi"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.100.1"
-license = "MIT OR Apache-2.0"
-description = "Pure-Rust Mnemopi cognitive memory backend for OMS v2 (RFC-0001 v5 §4.4 Slot 2, Phase 2)"
+license = "MIT"
+repository = "https://github.com/Oh-My-Soup/oms-memory-mnemopi"
+description = "Local SQLite memory backend for OMS with full-text, vector, graph, fact and recency recall"
 
 [dependencies]
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
