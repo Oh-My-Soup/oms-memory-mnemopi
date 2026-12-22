@@ -178,6 +178,15 @@ impl MnemopiStore {
             _ => record.idempotency_key.as_str().to_owned(),
         };
 
+        // Pruning goes by this time, so it must not go back when the clock is set back. The new
+        // message would count as the oldest one, and be removed at once.
+        let newest: Option<i64> = tx.query_row(
+            "SELECT MAX(retained_at_ms) FROM retention_log WHERE scope_key = ?1",
+            params![skey],
+            |row| row.get(0),
+        )?;
+        let retained_i64 = newest.map_or(now_i64, |newest| newest.max(now_i64));
+
         // Older builds logged the record without its text.
         let changed = tx.execute(
             "INSERT INTO retention_log
@@ -196,7 +205,7 @@ impl MnemopiStore {
                 record.module_id.as_str(),
                 payload_ref,
                 record_json,
-                now_i64,
+                retained_i64,
                 logged_text,
             ],
         )?;
@@ -340,36 +349,65 @@ mod tests {
         assert_eq!(excerpt("short"), "short");
     }
 
+    fn retain(store: &MnemopiStore, entry_id: u64, scope: &ExecutionContextScope) {
+        let payload = format!("message number {entry_id}");
+        let digest = ContentDigest::sha256_of(payload.as_bytes());
+        let record = RetentionRecord {
+            idempotency_key: IdempotencyKey::new(format!("ret:{entry_id}")).unwrap(),
+            exchange_entry_id: entry_id,
+            module_id: ModuleId::new("oms/memory-mnemopi").unwrap(),
+            session_id: SessionId::new(1),
+            branch_id: BranchId::new(1),
+            status: RetentionStatus::RetentionRequested,
+            payload_ref: BlobRef::new(format!("blob:sha256:{}", digest.as_hex())).unwrap(),
+            created_at_unix_ms: entry_id,
+            acknowledged_at_unix_ms: None,
+        };
+        assert!(
+            store
+                .record_retention_idempotent_with_payload(&record, payload.as_bytes(), scope)
+                .unwrap()
+        );
+    }
+
+    fn prune(store: &MnemopiStore, scope: &ExecutionContextScope, max_records: usize) {
+        let mut conn = store.lock().unwrap();
+        let tx = conn.transaction().unwrap();
+        prune_retained_tx(&tx, &scope_key(scope), max_records).unwrap();
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn pruning_keeps_the_newest_message_after_the_clock_was_set_back() {
+        let store = MnemopiStore::open_in_memory().unwrap();
+        let scope = ExecutionContextScope::UserGlobal;
+        retain(&store, 1, &scope);
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE retention_log SET retained_at_ms = 4000000000000",
+                [],
+            )
+            .unwrap();
+        retain(&store, 2, &scope);
+        prune(&store, &scope, 1);
+        let is_kept = |key: &str| {
+            store
+                .is_retained(&IdempotencyKey::new(key).unwrap())
+                .unwrap()
+        };
+        assert_eq!((is_kept("ret:1"), is_kept("ret:2")), (false, true));
+    }
+
     #[test]
     fn pruning_removes_the_oldest_message_from_every_table() {
         let store = MnemopiStore::open_in_memory().unwrap();
         let scope = ExecutionContextScope::UserGlobal;
         for entry_id in 1..=3_u64 {
-            let payload = format!("message number {entry_id}");
-            let digest = ContentDigest::sha256_of(payload.as_bytes());
-            let record = RetentionRecord {
-                idempotency_key: IdempotencyKey::new(format!("ret:{entry_id}")).unwrap(),
-                exchange_entry_id: entry_id,
-                module_id: ModuleId::new("oms/memory-mnemopi").unwrap(),
-                session_id: SessionId::new(1),
-                branch_id: BranchId::new(1),
-                status: RetentionStatus::RetentionRequested,
-                payload_ref: BlobRef::new(format!("blob:sha256:{}", digest.as_hex())).unwrap(),
-                created_at_unix_ms: entry_id,
-                acknowledged_at_unix_ms: None,
-            };
-            assert!(
-                store
-                    .record_retention_idempotent_with_payload(&record, payload.as_bytes(), &scope)
-                    .unwrap()
-            );
+            retain(&store, entry_id, &scope);
         }
-        {
-            let mut conn = store.lock().unwrap();
-            let tx = conn.transaction().unwrap();
-            prune_retained_tx(&tx, &scope_key(&scope), 2).unwrap();
-            tx.commit().unwrap();
-        }
+        prune(&store, &scope, 2);
         let counts = store.scope_counts(&scope).unwrap();
         assert_eq!(
             (
