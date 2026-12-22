@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use super::{
     error::MnemopiError,
     records::{Episode, FactRecord, NewEpisodeInput, ScopeTableCounts, TripleRecord},
+    retention::remove_retained_of_branch_tx,
     rows::{
         get_episode_conn, insert_episode_conn, insert_fact_conn, insert_triple_conn,
         map_episode_row, now_unix_ms, u64_to_i64,
@@ -333,10 +334,7 @@ impl MnemopiStore {
         {
             let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
             let bid_i64 = u64_to_i64(branch_id.as_u64(), "branch_id")?;
-            tx.execute(
-                "DELETE FROM retention_log WHERE session_id = ?1 AND branch_id = ?2",
-                params![sid_i64, bid_i64],
-            )?;
+            remove_retained_of_branch_tx(&tx, sid_i64, bid_i64)?;
         }
 
         // 3. Record deletion tombstone.

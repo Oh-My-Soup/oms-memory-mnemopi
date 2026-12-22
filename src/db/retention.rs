@@ -1,5 +1,7 @@
 //! Retained exchanges and the episodes made from them.
 
+use std::collections::BTreeMap;
+
 use oms_contracts::{
     CanonicalMessage, ContentBlock, ContentDigest, ExecutionContextScope, IdempotencyKey,
     PromptRegion, RetentionRecord, SessionId, ToolOutcome,
@@ -300,35 +302,65 @@ fn prune_retained_tx(
         )?;
         rows.collect::<Result<_, _>>()?
     };
-    for key in expired {
-        let id = episode_id(&key);
-        let blob_ref: Option<String> = tx
+    remove_retained_tx(tx, &expired)
+}
+
+/// Remove the retained messages of a session branch, also those in the scope of a project.
+pub(super) fn remove_retained_of_branch_tx(
+    tx: &Transaction<'_>,
+    session_id: i64,
+    branch_id: i64,
+) -> Result<(), MnemopiError> {
+    let retained: Vec<String> = tx
+        .prepare(
+            "SELECT idempotency_key FROM retention_log
+             WHERE session_id = ?1 AND branch_id = ?2",
+        )?
+        .query_map(params![session_id, branch_id], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    remove_retained_tx(tx, &retained)
+}
+
+/// Remove the retained messages with these keys from every table.
+fn remove_retained_tx(tx: &Transaction<'_>, keys: &[String]) -> Result<(), MnemopiError> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    // One statement for all entries of the index, and one for the blobs of a scope. Each of them
+    // reads the whole table or scope, so one for each message would take seconds.
+    let ids: Vec<String> = keys.iter().map(|key| episode_id(key)).collect();
+    tx.execute(
+        "DELETE FROM fts_episodes WHERE episode_id IN (SELECT value FROM json_each(?1))",
+        params![serde_json::to_string(&ids)?],
+    )?;
+    let mut blobs_by_scope: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (key, id) in keys.iter().zip(&ids) {
+        tx.execute(
+            "DELETE FROM reward_ledger WHERE episode_id = ?1",
+            params![id],
+        )?;
+        let blob: Option<(String, String)> = tx
             .query_row(
-                "SELECT blob_ref FROM episodic_memory WHERE id = ?1",
+                "DELETE FROM episodic_memory WHERE id = ?1 RETURNING scope_key, blob_ref",
                 params![id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        if let Some(blob_ref) = blob_ref {
-            for statement in [
-                "DELETE FROM fts_episodes WHERE episode_id = ?1",
-                "DELETE FROM reward_ledger WHERE episode_id = ?1",
-                "DELETE FROM episodic_memory WHERE id = ?1",
-            ] {
-                tx.execute(statement, params![id])?;
-            }
-            tx.execute(
-                "DELETE FROM contribution_blobs
-                 WHERE scope_key = ?1 AND blob_ref = ?2
-                   AND NOT EXISTS (
-                       SELECT 1 FROM episodic_memory WHERE scope_key = ?1 AND blob_ref = ?2
-                   )",
-                params![skey, blob_ref],
-            )?;
+        if let Some((skey, blob_ref)) = blob {
+            blobs_by_scope.entry(skey).or_default().push(blob_ref);
         }
         tx.execute(
             "DELETE FROM retention_log WHERE idempotency_key = ?1",
             params![key],
+        )?;
+    }
+    for (skey, blob_refs) in blobs_by_scope {
+        tx.execute(
+            "DELETE FROM contribution_blobs
+             WHERE scope_key = ?1
+               AND blob_ref IN (SELECT value FROM json_each(?2))
+               AND blob_ref NOT IN (SELECT blob_ref FROM episodic_memory WHERE scope_key = ?1)",
+            params![skey, serde_json::to_string(&blob_refs)?],
         )?;
     }
     Ok(())

@@ -1580,6 +1580,42 @@ fn confirmation_does_not_overwrite_unreadable_supporting_episodes() {
     assert_eq!(mem.list_beliefs(&skey).expect("list beliefs"), vec![first]);
 }
 
+/// What a session said is kept in the scope of its project. It is deleted with the session.
+#[tokio::test]
+async fn deleting_a_session_removes_its_messages_from_the_project() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let project = test_scope("deleted-session");
+    let deleted = message_payload(MessageRole::User, "The zeppelin lands in Frankfurt");
+    let kept = message_payload(MessageRole::User, "The zeppelin needs helium");
+    retain(&mem, 1, 1, &deleted, &project)
+        .await
+        .expect("retain exchange");
+    retain(&mem, 2, 1, &kept, &project)
+        .await
+        .expect("retain exchange of another session");
+
+    mem.delete_scope(&ExecutionContextScope::Session {
+        session_id: SessionId::new(1),
+        branch_id: BranchId::new(1),
+    })
+    .await
+    .expect("delete session");
+    assert_eq!(
+        recalled_texts(&mem, 3, "zeppelin", &project).await,
+        ["The user said in an earlier session:\nThe zeppelin needs helium"]
+    );
+    let counts = mem.scope_counts(&project).expect("count rows");
+    assert_eq!(
+        (
+            counts.retention_log,
+            counts.episodic_memory,
+            counts.fts_episodes,
+            counts.contribution_blobs
+        ),
+        (1, 1, 1, 1)
+    );
+}
+
 /// The clock was ahead when the project was deleted, and is set back before the next deletion.
 #[tokio::test]
 async fn a_deletion_stays_in_force_after_the_clock_is_set_back() {
