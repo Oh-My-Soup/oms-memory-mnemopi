@@ -1639,3 +1639,46 @@ async fn retained_exchanges_do_not_crowd_out_a_stored_memory() {
         ["Releases happen on Thursdays"]
     );
 }
+
+/// A failure in the middle of a promotion leaves nothing behind, so the next one starts afresh.
+#[test]
+fn a_failed_promotion_does_not_store_the_item_twice() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let scope = test_scope("failed-promotion");
+    let skey = scope_key(&scope);
+    let belief = mem
+        .observe_belief(BeliefObservation::new(
+            &skey,
+            "database:is",
+            "mysql",
+            "ep_first",
+        ))
+        .expect("observe belief")
+        .belief;
+    let set_supporting = |json: &str| {
+        mem.store()
+            .lock()
+            .expect("lock sqlite")
+            .execute(
+                "UPDATE belief_ledger SET supporting_episodes_json = ?1 WHERE belief_id = ?2",
+                [json, &belief.belief_id],
+            )
+            .expect("write supporting episodes")
+    };
+    mem.retain_working(WorkingMemoryInput::new(&skey, "s1", "Database is MySQL"))
+        .expect("retain working");
+
+    set_supporting("not json");
+    mem.consolidate(&scope)
+        .expect_err("the belief cannot be confirmed");
+    let counts = mem.scope_counts(&scope).expect("count rows");
+    assert_eq!(
+        (counts.episodic_memory, counts.facts, counts.triples),
+        (0, 0, 0)
+    );
+
+    set_supporting("[]");
+    let report = mem.consolidate(&scope).expect("consolidate");
+    assert_eq!(report.promoted_episode_ids.len(), 1);
+    assert_eq!(mem.scope_counts(&scope).unwrap().episodic_memory, 1);
+}

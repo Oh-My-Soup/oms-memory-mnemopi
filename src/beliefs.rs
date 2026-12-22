@@ -8,7 +8,7 @@ use oms_mnemopi_kernel::{
     BeliefLedgerState as KernelBeliefLedger, BeliefStatus as KernelBeliefStatus, MAX_CONFIDENCE_BP,
     SubjectSlotHash,
 };
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -218,6 +218,17 @@ impl BeliefLedger {
         conn: &mut Connection,
         obs: BeliefObservation,
     ) -> Result<BeliefObserveOutcome, MnemopiError> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let outcome = Self::observe_tx(&tx, obs)?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// [`Self::observe`] as a part of a larger transaction.
+    pub(crate) fn observe_tx(
+        tx: &Transaction<'_>,
+        obs: BeliefObservation,
+    ) -> Result<BeliefObserveOutcome, MnemopiError> {
         let claim_key = canonical_text(&obs.claim_key);
         let stance = canonical_text(&obs.stance);
         if obs.scope_key.trim().is_empty() || claim_key.is_empty() || stance.is_empty() {
@@ -228,8 +239,6 @@ impl BeliefLedger {
         let created_at_ms = obs.created_at_ms.unwrap_or_else(now_unix_ms);
         let created_i64 = u64_to_i64(created_at_ms, "created_at_ms")?;
         let rel = obs.authority.reliability(!obs.evidence_digest.is_empty());
-
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let existing_active: Vec<BeliefRecord> = {
             let mut stmt = tx.prepare(
@@ -549,8 +558,6 @@ impl BeliefLedger {
                 0.0,
             )
         };
-
-        tx.commit()?;
 
         Ok(BeliefObserveOutcome {
             belief,

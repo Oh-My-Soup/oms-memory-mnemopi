@@ -12,7 +12,7 @@ use crate::{
     db::{
         DEFAULT_EMBEDDING_DIM, Episode, MnemopiError, NewEpisodeInput, TripleRecord,
         WorkingMemoryItem, canonical_text, decode_f32_blob, encode_binary_sign_vector,
-        encode_f32_blob, get_episode_conn, hash_ngram_embed, insert_episode_conn, insert_fact_conn,
+        encode_f32_blob, get_episode_conn, hash_ngram_embed, insert_episode_tx, insert_fact_conn,
         insert_triple_conn, normalize_vector, now_unix_ms, region_from_db, region_to_db,
         sanitize_finite_f64, sanitize_memory_placement, u64_to_i64,
     },
@@ -241,6 +241,9 @@ pub fn retain_working(
 
 /// Promote all unconsolidated `working_memory` items in `scope_key` into `episodic_memory`,
 /// index them in `fts_episodes`, extract facts/triples, and resolve belief contradictions.
+///
+/// Each item is promoted completely or not at all. An item that another process promoted or
+/// deleted in the meantime is left out.
 pub fn consolidate(
     conn: &mut Connection,
     scope_key: &str,
@@ -280,6 +283,14 @@ pub fn consolidate(
     let mut report = ConsolidationReport::default();
 
     for item in pending {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let claimed = tx.execute(
+            "UPDATE working_memory SET consolidated = 1 WHERE id = ?1 AND consolidated = 0",
+            params![item.id],
+        )?;
+        if claimed == 0 {
+            continue;
+        }
         let ep_input = NewEpisodeInput {
             id: None,
             scope_key: item.scope_key.clone(),
@@ -295,14 +306,14 @@ pub fn consolidate(
             placement: item.placement,
             metadata: item.metadata.clone(),
         };
-        let episode = insert_episode_conn(conn, ep_input)?;
+        let episode = insert_episode_tx(&tx, ep_input, None)?;
         report.promoted_episode_ids.push(episode.id.clone());
 
         // Extract deterministic facts, triples, and belief claims.
         let relations = extract_relations_from_text(&episode.content);
         for rel in relations {
             insert_fact_conn(
-                conn,
+                &tx,
                 &episode.scope_key,
                 &episode.id,
                 &rel.subject,
@@ -314,7 +325,7 @@ pub fn consolidate(
             report.extracted_facts += 1;
 
             insert_triple_conn(
-                conn,
+                &tx,
                 &episode.scope_key,
                 &episode.id,
                 &rel.subject,
@@ -333,8 +344,8 @@ pub fn consolidate(
             ) {
                 let claim_key = format!("{}:{}", canonical_text(&rel.subject), rel.predicate);
                 let digest = hex::encode(Sha256::digest(episode.content.as_bytes()));
-                let outcome = BeliefLedger::observe(
-                    conn,
+                let outcome = BeliefLedger::observe_tx(
+                    &tx,
                     BeliefObservation {
                         scope_key: episode.scope_key.clone(),
                         claim_key,
@@ -355,10 +366,7 @@ pub fn consolidate(
             }
         }
 
-        conn.execute(
-            "UPDATE working_memory SET consolidated = 1 WHERE id = ?1",
-            params![item.id],
-        )?;
+        tx.commit()?;
     }
 
     Ok(report)

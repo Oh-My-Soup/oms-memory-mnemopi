@@ -23,7 +23,7 @@ pub(crate) use retention::EXCHANGE_TIER;
 pub use retention::extract_retention_payload_text;
 pub use rows::now_unix_ms;
 pub(crate) use rows::{
-    get_episode_conn, i64_to_u64, insert_episode_conn, insert_fact_conn, insert_triple_conn,
+    get_episode_conn, i64_to_u64, insert_episode_tx, insert_fact_conn, insert_triple_conn,
     map_episode_row, sanitize_finite_f64, u64_to_i64,
 };
 pub(crate) use scope::{region_from_db, region_to_db};

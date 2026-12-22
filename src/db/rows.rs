@@ -45,7 +45,7 @@ pub(crate) fn sanitize_finite_f64(value: f64, default: f64, min: f64, max: f64) 
     }
 }
 
-pub(crate) fn insert_episode_conn(
+pub(super) fn insert_episode_conn(
     conn: &mut Connection,
     input: NewEpisodeInput,
 ) -> Result<Episode, MnemopiError> {
@@ -56,7 +56,7 @@ pub(crate) fn insert_episode_conn(
 }
 
 /// Insert an episode. A prompt gets `recalled_text` in place of the content, if it is set.
-pub(super) fn insert_episode_tx(
+pub(crate) fn insert_episode_tx(
     tx: &Transaction<'_>,
     input: NewEpisodeInput,
     recalled_text: Option<&str>,
