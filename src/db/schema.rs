@@ -338,3 +338,59 @@ fn keep_one_active_belief(conn: &Connection) -> Result<(), MnemopiError> {
     tx.commit()?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        thread,
+        time::Duration,
+    };
+
+    use super::*;
+
+    static IS_WAITING: AtomicBool = AtomicBool::new(false);
+
+    fn wait_for_lock(_attempts: i32) -> bool {
+        IS_WAITING.store(true, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(1));
+        true
+    }
+
+    /// Another process adds the missing columns while this one waits to do the same.
+    #[test]
+    fn an_old_database_can_be_upgraded_by_two_processes_at_once() {
+        let path = std::env::temp_dir().join(format!(
+            "oms-mnemopi-upgrade-{}.sqlite",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let first = Connection::open(&path).unwrap();
+        configure_and_init_schema(&first, true).unwrap();
+        first
+            .execute_batch(
+                "ALTER TABLE belief_ledger DROP COLUMN superseded_by;
+                 ALTER TABLE belief_ledger DROP COLUMN supporting_episodes_json;",
+            )
+            .unwrap();
+        let mut second = Connection::open(&path).unwrap();
+        second.busy_handler(Some(wait_for_lock)).unwrap();
+
+        first
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                 ALTER TABLE belief_ledger ADD COLUMN superseded_by TEXT;
+                 ALTER TABLE belief_ledger
+                     ADD COLUMN supporting_episodes_json TEXT NOT NULL DEFAULT '[]';",
+            )
+            .unwrap();
+        let upgrade = thread::spawn(move || keep_one_active_belief(&second));
+        while !IS_WAITING.load(Ordering::SeqCst) && !upgrade.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        first.execute_batch("COMMIT;").unwrap();
+        upgrade.join().unwrap().unwrap();
+
+        drop(first);
+        std::fs::remove_file(&path).unwrap();
+    }
+}
