@@ -2,19 +2,22 @@
 //! (with deterministic fact/triple extraction and belief contradiction resolution),
 //! structured reflection synthesis, and memory editing (`Update | Forget | Invalidate`).
 
-use crate::beliefs::{BeliefAuthority, BeliefLedger, BeliefObservation, BeliefRecord, BeliefStatus};
-use crate::db::{
-    canonical_text, decode_f32_blob, encode_binary_sign_vector, encode_f32_blob, get_episode_conn,
-    hash_ngram_embed, insert_episode_conn, insert_fact_conn, insert_triple_conn, normalize_vector,
-    now_unix_ms, region_from_db, region_to_db, sanitize_finite_f64, sanitize_memory_placement,
-    u64_to_i64, Episode, MnemopiError, NewEpisodeInput, TripleRecord, WorkingMemoryItem,
-    DEFAULT_EMBEDDING_DIM,
-};
-use crate::recall::{polyphonic_recall, RecallHit, RecallOptions};
 use oms_contracts::{BlobRef, ContentDigest, PromptRegion};
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::{
+    beliefs::{BeliefAuthority, BeliefLedger, BeliefObservation, BeliefRecord, BeliefStatus},
+    db::{
+        DEFAULT_EMBEDDING_DIM, Episode, MnemopiError, NewEpisodeInput, TripleRecord,
+        WorkingMemoryItem, canonical_text, decode_f32_blob, encode_binary_sign_vector,
+        encode_f32_blob, get_episode_conn, hash_ngram_embed, insert_episode_conn, insert_fact_conn,
+        insert_triple_conn, normalize_vector, now_unix_ms, region_from_db, region_to_db,
+        sanitize_finite_f64, sanitize_memory_placement, u64_to_i64,
+    },
+    recall::{RecallHit, RecallOptions, polyphonic_recall},
+};
 
 /// Input for staging a working-memory item awaiting consolidation.
 #[derive(Debug, Clone)]
@@ -326,11 +329,7 @@ pub fn consolidate(
                 rel.predicate.as_str(),
                 "is" | "uses" | "targets" | "prefers" | "equals"
             ) {
-                let claim_key = format!(
-                    "{}:{}",
-                    canonical_text(&rel.subject),
-                    rel.predicate
-                );
+                let claim_key = format!("{}:{}", canonical_text(&rel.subject), rel.predicate);
                 let digest = hex::encode(Sha256::digest(episode.content.as_bytes()));
                 let outcome = BeliefLedger::observe(
                     conn,
@@ -451,7 +450,10 @@ pub fn edit_memory(
                 "DELETE FROM fts_episodes WHERE episode_id = ?1",
                 params![episode_id],
             )?;
-            tx.execute("DELETE FROM facts WHERE episode_id = ?1", params![episode_id])?;
+            tx.execute(
+                "DELETE FROM facts WHERE episode_id = ?1",
+                params![episode_id],
+            )?;
             tx.execute(
                 "DELETE FROM triples WHERE episode_id = ?1",
                 params![episode_id],

@@ -1,17 +1,20 @@
 //! SQLite WAL + FTS5 storage layer, vector encoding, deterministic local hash-ngram
 //! embedder, and hard scope deletion for `oms-memory-mnemopi`.
 
+use std::{
+    path::Path,
+    sync::{Arc, Mutex, MutexGuard},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
 use oms_contracts::{
     BlobRef, CanonicalMessage, ContentBlock, ContentDigest, ContractError, ExecutionContextScope,
     IdempotencyKey, PromptRegion, RetentionRecord, SessionId, ToolOutcome,
 };
 use oms_sdk::SdkError;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 /// Default dimension for deterministic local hash-ngram embeddings.
@@ -245,11 +248,19 @@ pub fn hash_ngram_embed(text: &str, dim: usize) -> Vec<f32> {
         let digest = hasher.finalize();
         // Two independent signed projections reduce hash collisions cleanly.
         let idx1 = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) as usize % dim;
-        let sign1 = if (digest[4] & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
+        let sign1 = if (digest[4] & 1) == 0 {
+            1.0_f32
+        } else {
+            -1.0_f32
+        };
         vec[idx1] += sign1 * weight;
 
         let idx2 = u32::from_le_bytes([digest[5], digest[6], digest[7], digest[8]]) as usize % dim;
-        let sign2 = if (digest[9] & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
+        let sign2 = if (digest[9] & 1) == 0 {
+            1.0_f32
+        } else {
+            -1.0_f32
+        };
         vec[idx2] += sign2 * (weight * 0.5);
     };
 
@@ -288,7 +299,12 @@ pub fn normalize_vector(input: &[f32]) -> Option<Vec<f32>> {
         return None;
     }
     let norm = norm_sq.sqrt();
-    Some(input.iter().map(|&v| (f64::from(v) / norm) as f32).collect())
+    Some(
+        input
+            .iter()
+            .map(|&v| (f64::from(v) / norm) as f32)
+            .collect(),
+    )
 }
 
 /// Compute cosine similarity between two `f32` vectors.
@@ -657,8 +673,9 @@ impl MnemopiStore {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let (stored_hex, bytes) = row
-            .ok_or_else(|| MnemopiError::NotFound(format!("contribution blob `{blob_ref}` not found")))?;
+        let (stored_hex, bytes) = row.ok_or_else(|| {
+            MnemopiError::NotFound(format!("contribution blob `{blob_ref}` not found"))
+        })?;
         let actual_hex = hex::encode(Sha256::digest(&bytes));
         if actual_hex != stored_hex {
             return Err(MnemopiError::Internal(format!(
@@ -909,14 +926,32 @@ impl MnemopiStore {
         )?;
 
         // 2. Hard-delete from all dependent tables for this scope.
-        tx.execute("DELETE FROM reward_ledger WHERE scope_key = ?1", params![skey])?;
-        tx.execute("DELETE FROM belief_ledger WHERE scope_key = ?1", params![skey])?;
+        tx.execute(
+            "DELETE FROM reward_ledger WHERE scope_key = ?1",
+            params![skey],
+        )?;
+        tx.execute(
+            "DELETE FROM belief_ledger WHERE scope_key = ?1",
+            params![skey],
+        )?;
         tx.execute("DELETE FROM triples WHERE scope_key = ?1", params![skey])?;
         tx.execute("DELETE FROM facts WHERE scope_key = ?1", params![skey])?;
-        tx.execute("DELETE FROM episodic_memory WHERE scope_key = ?1", params![skey])?;
-        tx.execute("DELETE FROM working_memory WHERE scope_key = ?1", params![skey])?;
-        tx.execute("DELETE FROM contribution_blobs WHERE scope_key = ?1", params![skey])?;
-        tx.execute("DELETE FROM retention_log WHERE scope_key = ?1", params![skey])?;
+        tx.execute(
+            "DELETE FROM episodic_memory WHERE scope_key = ?1",
+            params![skey],
+        )?;
+        tx.execute(
+            "DELETE FROM working_memory WHERE scope_key = ?1",
+            params![skey],
+        )?;
+        tx.execute(
+            "DELETE FROM contribution_blobs WHERE scope_key = ?1",
+            params![skey],
+        )?;
+        tx.execute(
+            "DELETE FROM retention_log WHERE scope_key = ?1",
+            params![skey],
+        )?;
 
         if let ExecutionContextScope::Session {
             session_id,
@@ -1192,8 +1227,9 @@ pub(crate) fn map_episode_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Episo
 
     let content_digest = ContentDigest::from_hex(&digest_hex)
         .unwrap_or_else(|_| ContentDigest::sha256_of(content.as_bytes()));
-    let blob_ref = BlobRef::new(blob_ref_str)
-        .unwrap_or_else(|_| BlobRef::new(format!("blob:sha256:{}", content_digest.as_hex())).expect("valid blob_ref"));
+    let blob_ref = BlobRef::new(blob_ref_str).unwrap_or_else(|_| {
+        BlobRef::new(format!("blob:sha256:{}", content_digest.as_hex())).expect("valid blob_ref")
+    });
     let metadata: serde_json::Value =
         serde_json::from_str(&metadata_json).unwrap_or_else(|_| serde_json::json!({}));
 
@@ -1384,7 +1420,10 @@ fn configure_and_init_schema(conn: &Connection, expect_wal: bool) -> Result<(), 
         cols
     };
     if !existing_belief_cols.iter().any(|c| c == "superseded_by") {
-        conn.execute("ALTER TABLE belief_ledger ADD COLUMN superseded_by TEXT", [])?;
+        conn.execute(
+            "ALTER TABLE belief_ledger ADD COLUMN superseded_by TEXT",
+            [],
+        )?;
     }
     if !existing_belief_cols
         .iter()

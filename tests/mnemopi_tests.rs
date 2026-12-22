@@ -6,11 +6,10 @@ use oms_contracts::{
     RetentionStatus, SessionId, TurnId,
 };
 use oms_memory_mnemopi::{
-    combine_voices_rrf, conservative_reward_score_bp, extract_relations_from_text,
-    jaccard_similarity, mmr_rerank, scope_key, wilson_lower_bound, BeliefAuthority,
-    BeliefObservation, BeliefStatus, EpisodeBeliefStatus, MemoryEditOp, MnemopiError,
-    MnemopiMemorySystem, NewEpisodeInput, PolyphonicVoice, RecallOptions, VoiceHit,
-    WorkingMemoryInput, WILSON_Z_95,
+    BeliefAuthority, BeliefObservation, BeliefStatus, EpisodeBeliefStatus, MemoryEditOp,
+    MnemopiError, MnemopiMemorySystem, NewEpisodeInput, PolyphonicVoice, RecallOptions, VoiceHit,
+    WILSON_Z_95, WorkingMemoryInput, combine_voices_rrf, conservative_reward_score_bp,
+    extract_relations_from_text, jaccard_similarity, mmr_rerank, scope_key, wilson_lower_bound,
 };
 use oms_sdk::{MemorySystem, SdkError};
 
@@ -45,8 +44,15 @@ fn test_1_polyphonic_recall_five_voices_and_mmr() {
     ep_fts_in.importance = 0.9;
     ep_fts_in.embedding = Some(vec![0.85, 0.5, 0.0, 0.0]);
     let ep_fts = mem.insert_episode(ep_fts_in).expect("insert ep_fts_fact");
-    mem.insert_fact(&skey, &ep_fts.id, "Alice", "leads", "Rust compiler optimization", 0.95)
-        .expect("insert fact");
+    mem.insert_fact(
+        &skey,
+        &ep_fts.id,
+        "Alice",
+        "leads",
+        "Rust compiler optimization",
+        0.95,
+    )
+    .expect("insert fact");
 
     // 2. Near-duplicate of ep_fts_fact (must be deduplicated by MMR / near-dup threshold!)
     let mut ep_dup_in = NewEpisodeInput::new(
@@ -68,7 +74,8 @@ fn test_1_polyphonic_recall_five_voices_and_mmr() {
     ep_vec_in.created_at_ms = Some(now_ms - 3 * one_day_ms);
     ep_vec_in.importance = 0.7;
     ep_vec_in.embedding = Some(vec![1.0, 0.0, 0.0, 0.0]);
-    mem.insert_episode(ep_vec_in).expect("insert ep_vector_only");
+    mem.insert_episode(ep_vec_in)
+        .expect("insert ep_vector_only");
 
     // 4. 2-Hop Graph episodes: Alice -> Bob -> HyperionKernel (`A -> B -> C`)
     // Hop 1 episode links Alice -> Bob
@@ -91,8 +98,15 @@ fn test_1_polyphonic_recall_five_voices_and_mmr() {
     ep_hop2_in.importance = 0.6;
     ep_hop2_in.embedding = Some(vec![0.0, 0.0, 1.0, 0.0]);
     let ep_hop2 = mem.insert_episode(ep_hop2_in).expect("insert ep_hop2");
-    mem.insert_triple(&skey, &ep_hop2.id, "Bob", "maintains", "HyperionKernel", 1.0)
-        .expect("insert hop2 triple");
+    mem.insert_triple(
+        &skey,
+        &ep_hop2.id,
+        "Bob",
+        "maintains",
+        "HyperionKernel",
+        1.0,
+    )
+    .expect("insert hop2 triple");
 
     // 5. Temporal contrast: very recent vs very stale unrelated episodes
     let mut ep_recent_in = NewEpisodeInput::new(&skey, "Fresh checkpoint logged minutes ago");
@@ -133,9 +147,16 @@ fn test_1_polyphonic_recall_five_voices_and_mmr() {
     assert!(hit_fts.voice_scores.contains_key(&PolyphonicVoice::Fts));
     assert!(hit_fts.voice_scores.contains_key(&PolyphonicVoice::Fact));
     assert!(hit_fts.voice_scores.contains_key(&PolyphonicVoice::Vector));
-    assert!(hit_fts.voice_scores.contains_key(&PolyphonicVoice::Temporal));
+    assert!(
+        hit_fts
+            .voice_scores
+            .contains_key(&PolyphonicVoice::Temporal)
+    );
 
-    let hit_vec = hits.iter().find(|h| h.episode.id == "ep_vector_only").unwrap();
+    let hit_vec = hits
+        .iter()
+        .find(|h| h.episode.id == "ep_vector_only")
+        .unwrap();
     assert!(hit_vec.voice_scores.contains_key(&PolyphonicVoice::Vector));
     assert!(!hit_vec.voice_scores.contains_key(&PolyphonicVoice::Fts));
 
@@ -167,7 +188,10 @@ fn test_1_polyphonic_recall_five_voices_and_mmr() {
             "Quantum entanglement error correction stabilizers",
         ))
         .expect("insert auto-embedded episode");
-    assert_eq!(ep_auto.embedding.len(), oms_memory_mnemopi::DEFAULT_EMBEDDING_DIM);
+    assert_eq!(
+        ep_auto.embedding.len(),
+        oms_memory_mnemopi::DEFAULT_EMBEDDING_DIM
+    );
     assert_eq!(
         ep_auto.binary_vec.len(),
         oms_memory_mnemopi::DEFAULT_EMBEDDING_DIM / 8
@@ -186,9 +210,11 @@ fn test_1_polyphonic_recall_five_voices_and_mmr() {
         )
         .expect("fallback embedder recall");
     assert_eq!(fallback_hits[0].episode.id, ep_auto.id);
-    assert!(fallback_hits[0]
-        .voice_scores
-        .contains_key(&PolyphonicVoice::Vector));
+    assert!(
+        fallback_hits[0]
+            .voice_scores
+            .contains_key(&PolyphonicVoice::Vector)
+    );
 
     // Verify standalone MMR diversity selection picks distinct item over slightly higher-scoring duplicate
     let mmr_items = vec![
@@ -260,7 +286,10 @@ fn test_2_belief_ledger_contradiction_and_recall_suppression() {
             &ep_new.id,
         ))
         .expect("observe belief 2");
-    assert_eq!(obs2.contradicted_belief_ids, vec![obs1.belief.belief_id.clone()]);
+    assert_eq!(
+        obs2.contradicted_belief_ids,
+        vec![obs1.belief.belief_id.clone()]
+    );
     assert!(
         obs2.surprise_score > 0.0,
         "contradicting an active belief must produce positive surprise_score"
@@ -297,7 +326,10 @@ fn test_2_belief_ledger_contradiction_and_recall_suppression() {
     corr_obs.is_correction = true;
     corr_obs.authority = BeliefAuthority::User;
     let obs3 = mem.observe_belief(corr_obs).expect("observe correction");
-    assert_eq!(obs3.superseded_belief_ids, vec![obs2.belief.belief_id.clone()]);
+    assert_eq!(
+        obs3.superseded_belief_ids,
+        vec![obs2.belief.belief_id.clone()]
+    );
 
     let hits_after = mem
         .recall(
@@ -421,12 +453,18 @@ fn test_3_reward_ledger_wilson_lower_bound_reranking() {
         .expect("recall with wilson reranking");
 
     assert_eq!(hits.len(), 3);
-    assert_eq!(hits[0].episode.id, ep_proven.id, "proven episode must rank #1");
+    assert_eq!(
+        hits[0].episode.id, ep_proven.id,
+        "proven episode must rank #1"
+    );
     assert_eq!(
         hits[1].episode.id, ep_unrewarded.id,
         "unrewarded episode must rank above consistently failed episode"
     );
-    assert_eq!(hits[2].episode.id, ep_failed.id, "failed episode must rank last");
+    assert_eq!(
+        hits[2].episode.id, ep_failed.id,
+        "failed episode must rank last"
+    );
     assert!(hits[0].score > hits[1].score);
     assert!(hits[1].score > hits[2].score);
 }
@@ -492,20 +530,17 @@ fn test_4_consolidation_reflection_and_memory_edit() {
         })
         .expect("update episode");
     assert_eq!(updated.action, "update");
-    assert!(updated
-        .episode
-        .as_ref()
-        .unwrap()
-        .content
-        .contains("Valkey"));
+    assert!(updated.episode.as_ref().unwrap().content.contains("Valkey"));
 
     let valkey_hits = mem
         .recall(&scope, "Valkey Sentinel", &RecallOptions::default())
         .expect("recall updated content");
     assert_eq!(valkey_hits[0].episode.id, ep_gateway_id);
-    assert!(valkey_hits[0]
-        .voice_scores
-        .contains_key(&PolyphonicVoice::Fts));
+    assert!(
+        valkey_hits[0]
+            .voice_scores
+            .contains_key(&PolyphonicVoice::Fts)
+    );
 
     // 2. memory_edit::Forget hides episode & removes FTS/facts/triples
     let forget_res = mem
@@ -533,7 +568,10 @@ fn test_4_consolidation_reflection_and_memory_edit() {
     let inv_ep = inv_res.episode.unwrap();
     assert!(inv_ep.invalidated);
     assert_eq!(
-        inv_ep.metadata.get("invalidation_reason").and_then(|v| v.as_str()),
+        inv_ep
+            .metadata
+            .get("invalidation_reason")
+            .and_then(|v| v.as_str()),
         Some("region decommissioned")
     );
 
@@ -565,7 +603,10 @@ async fn test_5_oms_sdk_memory_system_compliance_and_hard_delete() {
     let db_path = tmp_dir.join("mnemopi.sqlite3");
     let mem = MnemopiMemorySystem::open(&db_path).expect("open file-backed WAL mnemopi");
 
-    assert_eq!(mem.module_identity().module_id.as_str(), "oms/memory-mnemopi");
+    assert_eq!(
+        mem.module_identity().module_id.as_str(),
+        "oms/memory-mnemopi"
+    );
 
     let session_a = SessionId::new(101);
     let branch_a = BranchId::new(1);
@@ -589,7 +630,10 @@ async fn test_5_oms_sdk_memory_system_compliance_and_hard_delete() {
         session_id: session_a,
         branch_id: branch_a,
         status: RetentionStatus::RetentionRequested,
-        payload_ref: BlobRef::new("blob:sha256:0000000000000000000000000000000000000000000000000000000000000001").unwrap(),
+        payload_ref: BlobRef::new(
+            "blob:sha256:0000000000000000000000000000000000000000000000000000000000000001",
+        )
+        .unwrap(),
         created_at_unix_ms: 1_750_000_000_000,
         acknowledged_at_unix_ms: None,
     };
@@ -615,8 +659,13 @@ async fn test_5_oms_sdk_memory_system_compliance_and_hard_delete() {
         .expect("fact a");
     mem.insert_triple(&skey_a, &ep_a.id, "ScopeA", "uses", "FTS5", 1.0)
         .expect("triple a");
-    mem.observe_belief(BeliefObservation::new(&skey_a, "scope_a:db", "sqlite", &ep_a.id))
-        .expect("belief a");
+    mem.observe_belief(BeliefObservation::new(
+        &skey_a,
+        "scope_a:db",
+        "sqlite",
+        &ep_a.id,
+    ))
+    .expect("belief a");
     mem.record_reward(&skey_a, &ep_a.id, true, None)
         .expect("reward a");
 
@@ -745,9 +794,7 @@ async fn h18_cross_scope_identical_content_blobs_survive_sibling_delete_scope() 
     assert_eq!(ep_a.blob_ref, ep_b.blob_ref);
 
     // Deleting Scope B must NOT delete Scope A's blob ownership or bytes!
-    mem.delete_scope(&scope_b)
-        .await
-        .expect("delete scope_b");
+    mem.delete_scope(&scope_b).await.expect("delete scope_b");
 
     // Scope B's scoped lookup is gone (NotFound).
     let b_err = mem
@@ -779,7 +826,9 @@ fn m8_non_finite_floats_are_sanitized_before_sqlite_and_recall() {
     for bad_imp in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let mut wm = WorkingMemoryInput::new(&skey, "sess-nan", "Redis caches hot session data");
         wm.importance = bad_imp;
-        let saved = mem.retain_working(wm).expect("working insert guards non-finite float");
+        let saved = mem
+            .retain_working(wm)
+            .expect("working insert guards non-finite float");
         assert!(saved.importance.is_finite());
         assert!((0.0..=1.0).contains(&saved.importance));
     }
@@ -835,7 +884,10 @@ fn h29_h30_single_active_belief_invariant_migration_and_kernel_wiring() {
     let skey = scope_key(&scope);
 
     let ep1 = mem
-        .insert_episode(NewEpisodeInput::new(&skey, "Primary database is PostgreSQL"))
+        .insert_episode(NewEpisodeInput::new(
+            &skey,
+            "Primary database is PostgreSQL",
+        ))
         .expect("insert ep1");
     let ep2 = mem
         .insert_episode(NewEpisodeInput::new(
@@ -868,7 +920,10 @@ fn h29_h30_single_active_belief_invariant_migration_and_kernel_wiring() {
         ))
         .expect("observe 2 confirmation");
 
-    assert!(obs2.confirmation, "second observation must be a confirmation");
+    assert!(
+        obs2.confirmation,
+        "second observation must be a confirmation"
+    );
     assert!(
         obs2.belief.confidence > obs1.belief.confidence,
         "confirmation must reinforce confidence: {} > {}",
@@ -924,7 +979,10 @@ fn h29_h30_single_active_belief_invariant_migration_and_kernel_wiring() {
             &ep3.id,
         ))
         .expect("observe contradiction");
-    assert_eq!(obs3.contradicted_belief_ids, vec![obs2.belief.belief_id.clone()]);
+    assert_eq!(
+        obs3.contradicted_belief_ids,
+        vec![obs2.belief.belief_id.clone()]
+    );
     let beliefs_final = mem.list_beliefs(&skey).expect("list final beliefs");
     let active_final: Vec<_> = beliefs_final
         .iter()
@@ -1171,12 +1229,18 @@ async fn h13_h14_retain_exchange_rejects_mismatched_module_and_ingests_real_payl
         .expect("idempotent duplicate retain_exchange_with_payload");
 
     assert_eq!(mem.scope_counts(&scope).unwrap().working_memory, 1);
-    let report = mem.consolidate(&scope).expect("consolidate retained exchange");
+    let report = mem
+        .consolidate(&scope)
+        .expect("consolidate retained exchange");
     assert_eq!(report.promoted_episode_ids.len(), 1);
     assert_eq!(report.extracted_facts, 1);
 
     let hits = mem
-        .recall(&scope, "AuroraGateway ValkeyCluster", &RecallOptions::default())
+        .recall(
+            &scope,
+            "AuroraGateway ValkeyCluster",
+            &RecallOptions::default(),
+        )
         .expect("recall retained canonical content");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].episode.content, "AuroraGateway uses ValkeyCluster");

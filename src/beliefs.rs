@@ -1,16 +1,18 @@
 //! Belief ledger, contradiction detection, surprise scoring, and episode belief
 //! projection (parity with `mnemopi/src/core/beliefs.ts`).
 
-use crate::db::{canonical_text, now_unix_ms, sanitize_finite_f64, u64_to_i64, MnemopiError};
+use std::collections::BTreeMap;
+
 use oms_mnemopi_kernel::{
     BeliefEpoch as KernelBeliefEpoch, BeliefId as KernelBeliefId,
-    BeliefLedgerState as KernelBeliefLedger, BeliefStatus as KernelBeliefStatus, SubjectSlotHash,
-    MAX_CONFIDENCE_BP,
+    BeliefLedgerState as KernelBeliefLedger, BeliefStatus as KernelBeliefStatus, MAX_CONFIDENCE_BP,
+    SubjectSlotHash,
 };
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+
+use crate::db::{MnemopiError, canonical_text, now_unix_ms, sanitize_finite_f64, u64_to_i64};
 
 /// Compute the deterministic 64-bit [`SubjectSlotHash`] for a normalized `(scope_key, claim_key)`
 /// belief slot used by the verified [`oms_mnemopi_kernel::BeliefLedgerState`] reducer.
@@ -247,7 +249,8 @@ impl BeliefLedger {
         // Uncontested Slot Invariant for `(scope_key, claim_key)`.
         let slot_hash = subject_slot_hash(&obs.scope_key, &claim_key);
         let mut kernel = KernelBeliefLedger::new(KernelBeliefEpoch::new(0));
-        let mut seeded_ids: Vec<(String, KernelBeliefId)> = Vec::with_capacity(existing_active.len());
+        let mut seeded_ids: Vec<(String, KernelBeliefId)> =
+            Vec::with_capacity(existing_active.len());
         for row in &existing_active {
             let kid = kernel
                 .assert_superseding_belief(slot_hash, confidence_to_bp(row.confidence))

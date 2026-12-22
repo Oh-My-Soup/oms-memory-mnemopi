@@ -1,11 +1,13 @@
 //! Reward ledger and Wilson Score Lower Bound reranker
 //! (parity with `mnemopi/src/core/rewards.ts`).
 
-use crate::db::{i64_to_u64, now_unix_ms, u64_to_i64, MnemopiError};
-use oms_mnemopi_kernel::{RewardCounter, SCORE_SCALE};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+use oms_mnemopi_kernel::{RewardCounter, SCORE_SCALE};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+use crate::db::{MnemopiError, i64_to_u64, now_unix_ms, u64_to_i64};
 
 /// 95% two-sided normal quantile (`z = 1.96`) used in Wilson score intervals.
 pub const WILSON_Z_95: f64 = 1.96;
@@ -149,10 +151,7 @@ impl RewardLedger {
             )
             .optional()?;
         let (prev_successes, prev_trials) = match existing {
-            Some((s, t)) => (
-                i64_to_u64(s, "successes")?,
-                i64_to_u64(t, "trials")?,
-            ),
+            Some((s, t)) => (i64_to_u64(s, "successes")?, i64_to_u64(t, "trials")?),
             None => (0, 0),
         };
 
@@ -168,9 +167,12 @@ impl RewardLedger {
                 MnemopiError::InvalidArgument(format!("reward counter overflow: {e:?}"))
             })?;
         }
-        let new_trials = counter.helpful.checked_add(counter.harmful).ok_or_else(|| {
-            MnemopiError::InvalidArgument("reward trials counter overflow".to_owned())
-        })?;
+        let new_trials = counter
+            .helpful
+            .checked_add(counter.harmful)
+            .ok_or_else(|| {
+                MnemopiError::InvalidArgument("reward trials counter overflow".to_owned())
+            })?;
         let new_succ_i64 = u64_to_i64(counter.helpful, "successes")?;
         let new_trials_i64 = u64_to_i64(new_trials, "trials")?;
 

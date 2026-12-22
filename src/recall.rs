@@ -2,19 +2,23 @@
 //! contradiction suppression, Wilson Score Lower Bound reranking, and MMR diversity
 //! selection (parity with `mnemopi/src/core/{polyphonic-recall,mmr}.ts`).
 
-use crate::beliefs::{BeliefLedger, EpisodeBeliefStatus};
-use crate::db::{
-    canonical_text, cosine_similarity, get_episode_conn, hash_ngram_embed, map_episode_row,
-    normalize_vector, now_unix_ms, sanitize_finite_f64, tokenize_words, u64_to_i64, Episode,
-    MnemopiError, DEFAULT_EMBEDDING_DIM,
-};
-use crate::rewards::{RewardLedger, WILSON_Z_95};
+use std::collections::{BTreeMap, BTreeSet};
+
 use oms_mnemopi_kernel::{
     DEFAULT_RRF_K, NUM_POLYPHONIC_VOICES, RRF_SCALE, SCORE_SCALE, fuse_five_voices, rrf_term,
 };
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+
+use crate::{
+    beliefs::{BeliefLedger, EpisodeBeliefStatus},
+    db::{
+        DEFAULT_EMBEDDING_DIM, Episode, MnemopiError, canonical_text, cosine_similarity,
+        get_episode_conn, hash_ngram_embed, map_episode_row, normalize_vector, now_unix_ms,
+        sanitize_finite_f64, tokenize_words, u64_to_i64,
+    },
+    rewards::{RewardLedger, WILSON_Z_95},
+};
 
 /// Standard RRF constant (`1 / (k + rank)`), matching `POLYPHONIC_RRF_K = 60`.
 pub const POLYPHONIC_RRF_K: f64 = 60.0;
@@ -33,12 +37,12 @@ pub const VOICE_MAX_RESULTS: usize = 64;
 
 /// Common English stop words filtered when extracting graph/fact query seeds.
 const STOP_WORDS: &[&str] = &[
-    "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by", "can", "could",
-    "did", "do", "does", "for", "from", "had", "has", "have", "he", "her", "here", "him", "his",
-    "how", "i", "if", "in", "into", "is", "it", "its", "just", "me", "my", "no", "not", "of",
-    "on", "or", "our", "out", "she", "should", "so", "some", "that", "the", "their", "them",
-    "then", "there", "these", "they", "this", "to", "us", "was", "we", "were", "what", "when",
-    "where", "which", "who", "why", "will", "with", "would", "you", "your",
+    "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by", "can", "could", "did",
+    "do", "does", "for", "from", "had", "has", "have", "he", "her", "here", "him", "his", "how",
+    "i", "if", "in", "into", "is", "it", "its", "just", "me", "my", "no", "not", "of", "on", "or",
+    "our", "out", "she", "should", "so", "some", "that", "the", "their", "them", "then", "there",
+    "these", "they", "this", "to", "us", "was", "we", "were", "what", "when", "where", "which",
+    "who", "why", "will", "with", "would", "you", "your",
 ];
 
 fn is_stop_word(word: &str) -> bool {
@@ -258,8 +262,16 @@ pub fn combine_voices_rrf(
         }
         let mut sorted = voice_hits.clone();
         sorted.sort_by(|a, b| {
-            let sa = if a.raw_score.is_finite() { a.raw_score } else { 0.0 };
-            let sb = if b.raw_score.is_finite() { b.raw_score } else { 0.0 };
+            let sa = if a.raw_score.is_finite() {
+                a.raw_score
+            } else {
+                0.0
+            };
+            let sb = if b.raw_score.is_finite() {
+                b.raw_score
+            } else {
+                0.0
+            };
             sb.total_cmp(&sa)
                 .then_with(|| a.episode_id.cmp(&b.episode_id))
         });
@@ -374,7 +386,11 @@ pub fn polyphonic_recall(
         // Ensure WILSON_Z_95 is kept consistent with reward entries.
         let _ = WILSON_Z_95;
         let raw_final = rrf_score * belief_factor * reward_mult;
-        let final_score = if raw_final.is_finite() { raw_final } else { 0.0 };
+        let final_score = if raw_final.is_finite() {
+            raw_final
+        } else {
+            0.0
+        };
 
         hydrated.push(RecallHit {
             episode,
@@ -567,9 +583,9 @@ fn entity_matches_seed(entity: &str, seeds: &[String]) -> bool {
         return false;
     }
     let e_tokens: BTreeSet<String> = tokenize_words(&e).into_iter().collect();
-    seeds.iter().any(|seed| {
-        e == *seed || e_tokens.contains(seed)
-    })
+    seeds
+        .iter()
+        .any(|seed| e == *seed || e_tokens.contains(seed))
 }
 
 /// Voice 3: Bounded 2-hop entity triple graph traversal (`A -> B -> C`) over `triples`.
@@ -666,10 +682,16 @@ pub fn graph_voice(
                 .and_modify(|s| *s = s.max(score))
                 .or_insert(score);
 
-            if from_subj && !visited_entities.contains(obj) && next_frontier.len() < GRAPH_VOICE_MAX_FRONTIER {
+            if from_subj
+                && !visited_entities.contains(obj)
+                && next_frontier.len() < GRAPH_VOICE_MAX_FRONTIER
+            {
                 next_frontier.insert(obj.clone());
             }
-            if from_obj && !visited_entities.contains(subj) && next_frontier.len() < GRAPH_VOICE_MAX_FRONTIER {
+            if from_obj
+                && !visited_entities.contains(subj)
+                && next_frontier.len() < GRAPH_VOICE_MAX_FRONTIER
+            {
                 next_frontier.insert(subj.clone());
             }
         }

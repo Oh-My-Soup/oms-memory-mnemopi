@@ -21,42 +21,42 @@ pub mod db;
 pub mod recall;
 pub mod rewards;
 
-pub use beliefs::{
-    subject_slot_hash, BeliefAuthority, BeliefLedger, BeliefObservation, BeliefObserveOutcome,
-    BeliefRecord, BeliefStatus, EpisodeBeliefStatus,
-};
-pub use consolidate::{
-    consolidate, edit_memory, extract_relations_from_text, reflect, retain_working,
-    ConsolidationReport, ExtractedRelation, MemoryEditOp, MemoryEditResult, ReflectionSummary,
-    WorkingMemoryInput,
-};
-pub use db::{
-    binary_hamming_similarity, canonical_text, cosine_similarity, decode_f32_blob,
-    encode_binary_sign_vector, encode_f32_blob, extract_retention_payload_text, hash_ngram_embed,
-    normalize_vector, sanitize_memory_placement, scope_key, tokenize_words, Episode, FactRecord,
-    MnemopiError, MnemopiStore, NewEpisodeInput, ScopeTableCounts, TripleRecord, WorkingMemoryItem,
-    DEFAULT_EMBEDDING_DIM,
-};
-pub use recall::{
-    combine_voices_rrf, fact_voice, fts_voice, graph_voice, jaccard_similarity, mmr_rerank,
-    polyphonic_recall, temporal_voice, vector_voice, PolyphonicVoice, RecallHit, RecallOptions,
-    VoiceHit, DEFAULT_MMR_LAMBDA, DEFAULT_NEAR_DUPLICATE_JACCARD, DEFAULT_TEMPORAL_DECAY_DAYS,
-    GRAPH_VOICE_MAX_DEPTH, GRAPH_VOICE_MAX_FRONTIER, POLYPHONIC_RRF_K, VOICE_MAX_RESULTS,
-};
-pub use rewards::{
-    conservative_reward_score_bp, reward_rerank_multiplier, wilson_lower_bound, wilson_upper_bound,
-    RewardEntry, RewardLedger, WILSON_Z_95,
-};
+use std::path::Path;
 
 use async_trait::async_trait;
+pub use beliefs::{
+    BeliefAuthority, BeliefLedger, BeliefObservation, BeliefObserveOutcome, BeliefRecord,
+    BeliefStatus, EpisodeBeliefStatus, subject_slot_hash,
+};
+pub use consolidate::{
+    ConsolidationReport, ExtractedRelation, MemoryEditOp, MemoryEditResult, ReflectionSummary,
+    WorkingMemoryInput, consolidate, edit_memory, extract_relations_from_text, reflect,
+    retain_working,
+};
+pub use db::{
+    DEFAULT_EMBEDDING_DIM, Episode, FactRecord, MnemopiError, MnemopiStore, NewEpisodeInput,
+    ScopeTableCounts, TripleRecord, WorkingMemoryItem, binary_hamming_similarity, canonical_text,
+    cosine_similarity, decode_f32_blob, encode_binary_sign_vector, encode_f32_blob,
+    extract_retention_payload_text, hash_ngram_embed, normalize_vector, sanitize_memory_placement,
+    scope_key, tokenize_words,
+};
 use oms_contracts::{
     ArtifactDigest, BlobRef, BranchId, ExecutionContextScope, IdempotencyKey, ModuleId,
     ModuleIdentity, ModuleTransport, PromptContribution, PromptRegion, PublisherId,
     RetentionRecord, SessionId, StoreTrustRootId, TargetTriple, TrustClass,
 };
 use oms_sdk::{MemorySystem, SdkError};
+pub use recall::{
+    DEFAULT_MMR_LAMBDA, DEFAULT_NEAR_DUPLICATE_JACCARD, DEFAULT_TEMPORAL_DECAY_DAYS,
+    GRAPH_VOICE_MAX_DEPTH, GRAPH_VOICE_MAX_FRONTIER, POLYPHONIC_RRF_K, PolyphonicVoice, RecallHit,
+    RecallOptions, VOICE_MAX_RESULTS, VoiceHit, combine_voices_rrf, fact_voice, fts_voice,
+    graph_voice, jaccard_similarity, mmr_rerank, polyphonic_recall, temporal_voice, vector_voice,
+};
+pub use rewards::{
+    RewardEntry, RewardLedger, WILSON_Z_95, conservative_reward_score_bp, reward_rerank_multiplier,
+    wilson_lower_bound, wilson_upper_bound,
+};
 use semver::Version;
-use std::path::Path;
 
 /// Pure-Rust Mnemopi cognitive memory system implementing [`oms_sdk::MemorySystem`].
 #[derive(Clone)]
@@ -195,8 +195,9 @@ impl MnemopiMemorySystem {
         object: &str,
         confidence: f64,
     ) -> Result<FactRecord, MnemopiError> {
-        self.store
-            .insert_fact(scope_key, episode_id, subject, predicate, object, confidence)
+        self.store.insert_fact(
+            scope_key, episode_id, subject, predicate, object, confidence,
+        )
     }
 
     /// Insert an entity triple `(subject, predicate, object)` linked to `episode_id`.
@@ -393,10 +394,7 @@ impl MnemopiMemorySystem {
                 scope: scope.clone(),
                 content_ref: hit.episode.blob_ref.clone(),
                 estimated_cost: u64::try_from(hit.episode.content.len()).unwrap_or(u64::MAX),
-                provenance: format!(
-                    "mnemopi:{}:{}:score={:.4}",
-                    skey, hit.episode.id, hit.score
-                ),
+                provenance: format!("mnemopi:{}:{}:score={:.4}", skey, hit.episode.id, hit.score),
             });
         }
         Ok(contributions)
@@ -443,9 +441,7 @@ impl MemorySystem for MnemopiMemorySystem {
         let mem = self.clone();
         let scope = scope.clone();
         tokio::task::spawn_blocking(move || {
-            mem.store
-                .delete_scope_hard(&scope)
-                .map_err(SdkError::from)
+            mem.store.delete_scope_hard(&scope).map_err(SdkError::from)
         })
         .await
         .map_err(|e| SdkError::Internal(format!("mnemopi delete_scope task failed: {e}")))?
