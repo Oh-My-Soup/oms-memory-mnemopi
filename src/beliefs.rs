@@ -427,7 +427,12 @@ impl BeliefLedger {
                 |row| row.get(0),
             )?;
             let mut supporting: Vec<String> =
-                serde_json::from_str(&prev_supporting_json).unwrap_or_default();
+                serde_json::from_str(&prev_supporting_json).map_err(|error| {
+                    MnemopiError::Internal(format!(
+                        "corrupt supporting episodes for belief `{}`: {error}",
+                        prev.belief_id
+                    ))
+                })?;
             if !supporting.contains(&prev.episode_id) {
                 supporting.push(prev.episode_id.clone());
             }
@@ -670,11 +675,9 @@ impl BeliefLedger {
 
 fn map_belief_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BeliefRecord> {
     let status_str: String = row.get(5)?;
-    let status = match status_str.as_str() {
-        "Active" | "active" => BeliefStatus::Active,
-        "Superseded" | "superseded" => BeliefStatus::Superseded,
-        _ => BeliefStatus::Contradicted,
-    };
+    let status = BeliefStatus::parse(&status_str).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(error))
+    })?;
     let authority_str: String = row.get(10)?;
     let is_corr: i64 = row.get(11)?;
     Ok(BeliefRecord {

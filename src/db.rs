@@ -3,7 +3,7 @@
 
 use std::{
     path::Path,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -505,6 +505,8 @@ impl std::fmt::Debug for MnemopiStore {
 
 impl MnemopiStore {
     /// Open or create a file-backed SQLite WAL + FTS5 store.
+    ///
+    /// The database file has mode `0o600`, and a symlinked path is refused.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, MnemopiError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
@@ -512,6 +514,7 @@ impl MnemopiStore {
                 std::fs::create_dir_all(parent)?;
             }
         }
+        prepare_private_sqlite_file(path)?;
         let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -519,6 +522,7 @@ impl MnemopiStore {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         configure_and_init_schema(&conn, true)?;
+        harden_sqlite_db_files(path)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -1282,6 +1286,75 @@ pub(crate) fn map_episode_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Episo
         blob_ref,
         metadata,
     })
+}
+
+/// Held while [`prepare_private_sqlite_file`] has a database file open. Closing any descriptor of a
+/// file drops all POSIX locks that the process holds on it, including those of a SQLite connection
+/// that another thread opened in the meantime.
+static CREATE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Refuse a symlinked database, and create a missing one with mode `0o600` before SQLite opens it.
+/// SQLite itself would create it with the umask permissions.
+fn prepare_private_sqlite_file(path: &Path) -> Result<(), MnemopiError> {
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(MnemopiError::InvalidArgument(format!(
+            "refusing to open symlinked SQLite database `{}`",
+            path.display()
+        )));
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let _guard = CREATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    // Close the file here, before the guard is released.
+    let created = options.open(path).map(drop);
+    match created {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(MnemopiError::Internal(format!(
+            "failed to create SQLite database `{}`: {error}",
+            path.display()
+        ))),
+    }
+}
+
+/// Set mode `0o600` on a database that already existed, and on its WAL and SHM files.
+fn harden_sqlite_db_files(path: &Path) -> Result<(), MnemopiError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
+            |error| {
+                MnemopiError::Internal(format!(
+                    "failed to set 0o600 on SQLite database `{}`: {error}",
+                    path.display()
+                ))
+            },
+        )?;
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar_path = Path::new(&sidecar);
+            if std::fs::symlink_metadata(sidecar_path).is_ok_and(|meta| meta.is_file()) {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best effort: SQLite may remove a sidecar between the stat and the chmod"
+                )]
+                let _ =
+                    std::fs::set_permissions(sidecar_path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 fn configure_and_init_schema(conn: &Connection, expect_wal: bool) -> Result<(), MnemopiError> {

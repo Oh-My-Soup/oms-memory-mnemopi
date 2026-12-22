@@ -22,6 +22,48 @@ fn test_scope(label: &str) -> ExecutionContextScope {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn file_backed_store_is_private_and_refuses_symlinks() {
+    use std::{
+        os::unix::fs::{PermissionsExt, symlink},
+        path::PathBuf,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "oms-mnemopi-private-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir(&tmp_dir).unwrap();
+    std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mode_of = |path: &PathBuf| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+    let db_path = tmp_dir.join("mnemopi.sqlite");
+    let mem = MnemopiMemorySystem::open(&db_path).expect("create memory database");
+    assert_eq!(mode_of(&db_path), 0o600);
+    drop(mem);
+
+    std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let reopened = MnemopiMemorySystem::open(&db_path).expect("reopen memory database");
+    assert_eq!(mode_of(&db_path), 0o600);
+    drop(reopened);
+
+    let link_path = tmp_dir.join("link.sqlite");
+    symlink(&db_path, &link_path).unwrap();
+    let error =
+        MnemopiMemorySystem::open(&link_path).expect_err("a symlinked database must be refused");
+    assert!(error.to_string().contains("symlinked"), "{error}");
+
+    // A directory in place of the WAL file makes SQLite fail right after it opened the database,
+    // which shows the mode that the file was created with.
+    let failed_path = tmp_dir.join("failed.sqlite");
+    std::fs::create_dir(tmp_dir.join("failed.sqlite-wal")).unwrap();
+    assert!(MnemopiMemorySystem::open(&failed_path).is_err());
+    assert_eq!(mode_of(&failed_path), 0o600);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
 /// Test 1: 5-voice Polyphonic Recall combines FTS5, cosine vector, 2-hop triple graph
 /// (`A -> B -> C`), facts, and temporal decay cleanly + MMR deduplication.
 #[test]
@@ -1282,4 +1324,86 @@ async fn h13_h14_retain_exchange_rejects_mismatched_module_and_ingests_real_payl
         !hits[0].episode.content.contains("retained exchange"),
         "must never contain fabricated placeholder prose"
     );
+}
+
+/// An unknown `belief_ledger.status` is reported as corruption, not as a contradiction.
+#[test]
+fn list_beliefs_rejects_unknown_status() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let skey = scope_key(&test_scope("belief-unknown-status"));
+    let observed = mem
+        .observe_belief(BeliefObservation::new(
+            &skey,
+            "production_db:engine",
+            "MySQL",
+            "ep_a",
+        ))
+        .expect("observe belief");
+    assert_eq!(mem.list_beliefs(&skey).expect("list beliefs").len(), 1);
+
+    let changed = mem
+        .store()
+        .lock()
+        .expect("lock sqlite")
+        .execute(
+            "UPDATE belief_ledger SET status = 'Retracted' WHERE belief_id = ?1",
+            [&observed.belief.belief_id],
+        )
+        .expect("write unknown status");
+    assert_eq!(changed, 1);
+
+    let err = mem
+        .list_beliefs(&skey)
+        .expect_err("an unknown status must not be listed as a belief");
+    assert!(
+        err.to_string()
+            .contains("corrupt belief status `Retracted`"),
+        "{err}"
+    );
+}
+
+/// Confirming a belief whose `supporting_episodes_json` is unreadable fails and keeps the row.
+#[test]
+fn confirmation_does_not_overwrite_unreadable_supporting_episodes() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let skey = scope_key(&test_scope("belief-unreadable-support"));
+    let observe = |episode_id: &str| {
+        mem.observe_belief(BeliefObservation::new(
+            &skey,
+            "production_db:engine",
+            "MySQL",
+            episode_id,
+        ))
+    };
+    let first = observe("ep_a").expect("observe belief").belief;
+
+    let changed = mem
+        .store()
+        .lock()
+        .expect("lock sqlite")
+        .execute(
+            "UPDATE belief_ledger SET supporting_episodes_json = 'not json' WHERE belief_id = ?1",
+            [&first.belief_id],
+        )
+        .expect("write unreadable list");
+    assert_eq!(changed, 1);
+
+    let err = observe("ep_b").expect_err("confirmation must fail");
+    assert!(
+        err.to_string().contains("corrupt supporting episodes"),
+        "{err}"
+    );
+
+    let stored: String = mem
+        .store()
+        .lock()
+        .expect("lock sqlite")
+        .query_row(
+            "SELECT supporting_episodes_json FROM belief_ledger WHERE belief_id = ?1",
+            [&first.belief_id],
+            |row| row.get(0),
+        )
+        .expect("read stored list");
+    assert_eq!(stored, "not json");
+    assert_eq!(mem.list_beliefs(&skey).expect("list beliefs"), vec![first]);
 }
