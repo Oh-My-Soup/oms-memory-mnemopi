@@ -38,21 +38,32 @@ pub fn fts_voice(
     scope_key: &str,
     query: &str,
 ) -> Result<Vec<VoiceHit>, MnemopiError> {
-    fts_voice_excluding(conn, scope_key, query, None)
+    let mut hits = fts_voice_excluding(conn, scope_key, query, None)?.hits;
+    hits.truncate(VOICE_MAX_RESULTS);
+    Ok(hits)
 }
 
-/// [`fts_voice`] without the retained exchanges of `exclude_session`.
+/// Full-text matches of a recall.
+#[derive(Default)]
+pub(super) struct FtsMatches {
+    /// Best first, at most [`VOICE_MAX_RESULTS`] retained exchanges and as many other memories.
+    pub(super) hits: Vec<VoiceHit>,
+    /// IDs of the retained exchanges in `hits`.
+    pub(super) exchange_ids: Vec<String>,
+}
+
+/// [`fts_voice`] without the retained exchanges of `exclude_session`. The other exchanges do not
+/// take the places of the memories that were stored on purpose.
 #[expect(
-    clippy::cast_possible_wrap,
     clippy::cast_precision_loss,
-    reason = "VOICE_MAX_RESULTS is 64 and bounds both the SQL limit and the row ranks"
+    reason = "a rank is at most twice VOICE_MAX_RESULTS, which is 64"
 )]
 pub(super) fn fts_voice_excluding(
     conn: &Connection,
     scope_key: &str,
     query: &str,
     exclude_session: Option<SessionId>,
-) -> Result<Vec<VoiceHit>, MnemopiError> {
+) -> Result<FtsMatches, MnemopiError> {
     let mut tokens = tokenize_words(query);
     // Common words match almost every exchange. A query of nothing else searches only the memories
     // that were stored on purpose.
@@ -63,7 +74,7 @@ pub(super) fn fts_voice_excluding(
         tokens.retain(|tok| !is_stop_word(tok));
     }
     if tokens.is_empty() {
-        return Ok(Vec::new());
+        return Ok(FtsMatches::default());
     }
     // Quote every token so punctuation/FTS operators never trigger FTS5 syntax errors.
     let mut unique_terms = BTreeSet::new();
@@ -78,23 +89,22 @@ pub(super) fn fts_voice_excluding(
         }
     }
     if clauses.is_empty() {
-        return Ok(Vec::new());
+        return Ok(FtsMatches::default());
     }
     let fts_query = clauses.join(" OR ");
 
     let mut stmt = conn.prepare(
-        "SELECT e.id, bm25(fts_episodes) AS bm25_rank
+        "SELECT e.id, e.tier = ?3, bm25(fts_episodes) AS bm25_rank
          FROM fts_episodes
          JOIN episodic_memory e ON e.id = fts_episodes.episode_id
          WHERE fts_episodes MATCH ?1
            AND e.scope_key = ?2
            AND e.forgotten = 0
            AND e.invalidated = 0
-           AND (e.tier != ?4
-                OR (?5 AND (?6 IS NULL
-                            OR json_extract(e.metadata_json, '$.session_id') IS NOT ?6)))
-         ORDER BY bm25_rank ASC, e.id ASC
-         LIMIT ?3",
+           AND (e.tier != ?3
+                OR (?4 AND (?5 IS NULL
+                            OR json_extract(e.metadata_json, '$.session_id') IS NOT ?5)))
+         ORDER BY bm25_rank ASC, e.id ASC",
     )?;
     let excluded_id = exclude_session
         .map(|session_id| u64_to_i64(session_id.as_u64(), "session_id"))
@@ -103,26 +113,35 @@ pub(super) fn fts_voice_excluding(
         params![
             fts_query,
             scope_key,
-            VOICE_MAX_RESULTS as i64,
             EXCHANGE_TIER,
             has_content_words,
             excluded_id
         ],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)),
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
     )?;
 
     let mut hits = Vec::new();
-    for (idx, row) in rows.enumerate() {
-        let (episode_id, _bm25) = row?;
+    let mut exchange_ids = Vec::new();
+    for row in rows {
+        let (episode_id, is_exchange) = row?;
+        let other_count = hits.len() - exchange_ids.len();
+        if is_exchange {
+            if exchange_ids.len() == VOICE_MAX_RESULTS {
+                continue;
+            }
+            exchange_ids.push(episode_id.clone());
+        } else if other_count == VOICE_MAX_RESULTS {
+            continue;
+        }
         // SQL ORDER BY bm25() ASC already placed best matches first; assign strictly
         // descending rank-derived scores so RRF preserves exact BM25 order.
         hits.push(VoiceHit {
             episode_id,
             voice: PolyphonicVoice::Fts,
-            raw_score: 1.0 / ((idx + 1) as f64),
+            raw_score: 1.0 / ((hits.len() + 1) as f64),
         });
     }
-    Ok(hits)
+    Ok(FtsMatches { hits, exchange_ids })
 }
 
 /// Voice 2: Cosine similarity over episode `f32` embeddings (with deterministic local
@@ -137,16 +156,18 @@ pub fn vector_voice(
     vector_voice_among(conn, scope_key, query, query_embedding, min_cosine, None)
 }
 
-/// [`vector_voice`] with only those retained exchanges whose IDs are in `exchange_ids`, a JSON
-/// array. `None` allows all of them.
+/// [`vector_voice`] with only those retained exchanges whose IDs are in `exchange_ids`, in addition
+/// to [`VOICE_MAX_RESULTS`] other memories. `None` allows all exchanges, but not in addition.
 pub(super) fn vector_voice_among(
     conn: &Connection,
     scope_key: &str,
     query: &str,
     query_embedding: Option<&[f32]>,
     min_cosine: f64,
-    exchange_ids: Option<&str>,
+    exchange_ids: Option<&[String]>,
 ) -> Result<Vec<VoiceHit>, MnemopiError> {
+    let max_results = VOICE_MAX_RESULTS + exchange_ids.map_or(0, <[String]>::len);
+    let exchange_ids = exchange_ids.map(serde_json::to_string).transpose()?;
     let min_cosine = sanitize_finite_f64(min_cosine, 0.05, -1.0, 1.0);
     let q_vec = if let Some(external) = query_embedding {
         match normalize_vector(external) {
@@ -207,7 +228,7 @@ pub(super) fn vector_voice_among(
             .total_cmp(&lhs.raw_score)
             .then_with(|| lhs.episode_id.cmp(&rhs.episode_id))
     });
-    hits.truncate(VOICE_MAX_RESULTS);
+    hits.truncate(max_results);
     Ok(hits)
 }
 
@@ -455,20 +476,23 @@ pub fn temporal_voice(
     temporal_voice_among(conn, scope_key, now_ms, decay_days, None)
 }
 
-/// [`temporal_voice`] with only those retained exchanges whose IDs are in `exchange_ids`, a JSON
-/// array. `None` allows all of them.
+/// [`temporal_voice`] with only those retained exchanges whose IDs are in `exchange_ids`, in
+/// addition to [`VOICE_MAX_RESULTS`] other memories. `None` allows all exchanges, but not in
+/// addition.
 #[expect(
     clippy::cast_possible_wrap,
     clippy::cast_precision_loss,
-    reason = "VOICE_MAX_RESULTS is 64, and the age in milliseconds only feeds an approximate decay weight"
+    reason = "the limit is at most twice VOICE_MAX_RESULTS, and the age in milliseconds only feeds an approximate decay weight"
 )]
 pub(super) fn temporal_voice_among(
     conn: &Connection,
     scope_key: &str,
     now_ms: u64,
     decay_days: f64,
-    exchange_ids: Option<&str>,
+    exchange_ids: Option<&[String]>,
 ) -> Result<Vec<VoiceHit>, MnemopiError> {
+    let max_results = VOICE_MAX_RESULTS + exchange_ids.map_or(0, <[String]>::len);
+    let exchange_ids = exchange_ids.map(serde_json::to_string).transpose()?;
     let tau = if decay_days.is_finite() && decay_days > 0.0 {
         decay_days
     } else {
@@ -483,12 +507,7 @@ pub(super) fn temporal_voice_among(
          LIMIT ?2",
     )?;
     let rows = stmt.query_map(
-        params![
-            scope_key,
-            VOICE_MAX_RESULTS as i64,
-            exchange_ids,
-            EXCHANGE_TIER
-        ],
+        params![scope_key, max_results as i64, exchange_ids, EXCHANGE_TIER],
         |row| {
             Ok((
                 row.get::<_, String>(0)?,

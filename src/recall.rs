@@ -147,7 +147,7 @@ fn word_set_similarity(words_a: &BTreeSet<String>, words_b: &BTreeSet<String>) -
 /// Relevance scores are normalized by the maximum candidate score so relevance and similarity
 /// operate on the same `[0.0, 1.0]` scale under `lambda * rel - (1 - lambda) * max_sim`.
 pub fn mmr_rerank<T, S, Sim>(
-    mut candidates: Vec<T>,
+    candidates: Vec<T>,
     top_k: usize,
     lambda: f64,
     near_duplicate_threshold: Option<f64>,
@@ -158,6 +158,33 @@ where
     S: Fn(&T) -> f64,
     Sim: Fn(&T, &T) -> f64,
 {
+    mmr_rerank_limited(
+        candidates,
+        top_k,
+        lambda,
+        near_duplicate_threshold,
+        score_fn,
+        similarity_fn,
+        |_| false,
+        usize::MAX,
+    )
+}
+
+/// [`mmr_rerank`] that selects at most `max_limited` of the candidates for which `is_limited` holds.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parameters of mmr_rerank and the two of the limit"
+)]
+fn mmr_rerank_limited<T>(
+    mut candidates: Vec<T>,
+    top_k: usize,
+    lambda: f64,
+    near_duplicate_threshold: Option<f64>,
+    score_fn: impl Fn(&T) -> f64,
+    similarity_fn: impl Fn(&T, &T) -> f64,
+    is_limited: impl Fn(&T) -> bool,
+    max_limited: usize,
+) -> Vec<T> {
     if top_k == 0 {
         return Vec::new();
     }
@@ -168,6 +195,9 @@ where
         let score = score_fn(item);
         if score.is_finite() { score } else { 0.0 }
     };
+    if max_limited == 0 {
+        candidates.retain(|candidate| !is_limited(candidate));
+    }
     candidates.sort_by(|lhs, rhs| safe_score(rhs).total_cmp(&safe_score(lhs)));
 
     let Some(top) = candidates.first() else {
@@ -183,11 +213,18 @@ where
 
     let (first, _) = remaining.remove(0);
     selected.push(first);
+    let mut limited_count = 0;
 
     while selected.len() < top_k {
         let Some(newest) = selected.last() else {
             break;
         };
+        if is_limited(newest) {
+            limited_count += 1;
+            if limited_count == max_limited {
+                remaining.retain(|(candidate, _)| !is_limited(candidate));
+            }
+        }
         for (cand, max_sim) in &mut remaining {
             let sim = sanitize_finite_f64(similarity_fn(cand, newest), 0.0, 0.0, 1.0);
             if sim > *max_sim {
@@ -338,24 +375,35 @@ pub fn polyphonic_recall(
     query: &str,
     options: &RecallOptions,
 ) -> Result<Vec<RecallHit>, MnemopiError> {
+    recall_with_few_exchanges(conn, scope_key, query, options, usize::MAX)
+}
+
+/// [`polyphonic_recall`] with at most `max_exchanges` retained exchanges. Other memories get the
+/// places that are left.
+pub(crate) fn recall_with_few_exchanges(
+    conn: &mut Connection,
+    scope_key: &str,
+    query: &str,
+    options: &RecallOptions,
+    max_exchanges: usize,
+) -> Result<Vec<RecallHit>, MnemopiError> {
     if options.top_k == 0 {
         return Ok(Vec::new());
     }
     let now_ms = options.now_ms.unwrap_or_else(now_unix_ms);
 
-    let v_fts = fts_voice_excluding(conn, scope_key, query, options.exclude_session)?;
+    let matches = fts_voice_excluding(conn, scope_key, query, options.exclude_session)?;
     // A scope has many retained exchanges. Recency or a loose vector match alone would add
     // unrelated talk to every prompt, so one of the words has to match. The others are left out
-    // here already, or they would take all the places of the memories that were stored on purpose.
-    let matched_ids: Vec<&str> = v_fts.iter().map(|hit| hit.episode_id.as_str()).collect();
-    let matched_ids = serde_json::to_string(&matched_ids)?;
+    // here already. Memories that were stored on purpose need no matching word, and exchanges do
+    // not take their places.
     let v_vec = vector_voice_among(
         conn,
         scope_key,
         query,
         options.query_embedding.as_deref(),
         options.min_vector_cosine,
-        Some(&matched_ids),
+        Some(&matches.exchange_ids),
     )?;
     let v_graph = graph_voice(conn, scope_key, query)?;
     let v_fact = fact_voice(conn, scope_key, query)?;
@@ -364,10 +412,13 @@ pub fn polyphonic_recall(
         scope_key,
         now_ms,
         options.temporal_decay_days,
-        Some(&matched_ids),
+        Some(&matches.exchange_ids),
     )?;
 
-    let fused = combine_voices_rrf(&[v_fts, v_vec, v_graph, v_fact, v_temporal], options.rrf_k);
+    let fused = combine_voices_rrf(
+        &[matches.hits, v_vec, v_graph, v_fact, v_temporal],
+        options.rrf_k,
+    );
     if fused.is_empty() {
         return Ok(Vec::new());
     }
@@ -449,13 +500,15 @@ pub fn polyphonic_recall(
             (hit, words)
         })
         .collect();
-    let selected: Vec<RecallHit> = mmr_rerank(
+    let selected: Vec<RecallHit> = mmr_rerank_limited(
         with_words,
         options.top_k,
         options.mmr_lambda,
         options.near_duplicate_jaccard,
         |(hit, _)| hit.score,
         |(_, lhs), (_, rhs)| word_set_similarity(lhs, rhs),
+        |(hit, _)| hit.episode.tier == EXCHANGE_TIER,
+        max_exchanges,
     )
     .into_iter()
     .map(|(hit, _)| hit)

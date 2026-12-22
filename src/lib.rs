@@ -59,7 +59,7 @@ pub use rewards::{
 };
 use semver::Version;
 
-use crate::db::EXCHANGE_TIER;
+use crate::recall::recall_with_few_exchanges;
 
 /// Messages of earlier sessions that one prompt gets. Each has at most 2 KiB.
 const MAX_RECALLED_EXCHANGES: usize = 5;
@@ -378,19 +378,13 @@ impl MnemopiMemorySystem {
             exclude_session: Some(session_id),
             ..self.default_recall_options.clone()
         };
-        let hits = self
-            .recall_scope_key(&skey, query, &options)
-            .map_err(SdkError::from)?;
+        let hits = {
+            let mut conn = self.store.lock()?;
+            recall_with_few_exchanges(&mut conn, &skey, query, &options, MAX_RECALLED_EXCHANGES)?
+        };
 
         let mut contributions = Vec::with_capacity(hits.len());
-        let mut recalled_exchanges = 0;
         for hit in hits {
-            if hit.episode.tier == EXCHANGE_TIER {
-                if recalled_exchanges == MAX_RECALLED_EXCHANGES {
-                    continue;
-                }
-                recalled_exchanges += 1;
-            }
             // RFC-0001 §4.4 Slot 2 invariant: NEVER emit SystemInstructions or ToolDefs!
             let placement = sanitize_memory_placement(hit.episode.placement);
             debug_assert!(matches!(

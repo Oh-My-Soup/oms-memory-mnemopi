@@ -1674,6 +1674,56 @@ async fn retained_exchanges_do_not_crowd_out_a_stored_memory() {
     );
 }
 
+/// The same with messages that match the prompt better than the memory does. More of them match than
+/// one search returns, and they get no more than their own places in the prompt.
+#[tokio::test]
+async fn matching_exchanges_do_not_crowd_out_a_stored_memory() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let project = test_scope("crowded-by-matches");
+    let memory = "Every release of the billing service happens on Thursdays after a long review";
+    let mut stored = NewEpisodeInput::new(scope_key(&project), memory);
+    stored.created_at_ms = Some(1_740_000_000_000);
+    mem.insert_episode(stored).expect("store memory");
+
+    for entry_id in 1..=80_u64 {
+        let text = format!("release first{entry_id} second{entry_id}");
+        let payload = message_payload(MessageRole::User, &text);
+        retain(&mem, 1, entry_id, &payload, &project)
+            .await
+            .expect("retain exchange");
+    }
+    let texts = recalled_texts(&mem, 2, "release", &project).await;
+    assert_eq!(texts.len(), 6, "{texts:?}");
+    assert!(texts.iter().any(|text| text == memory), "{texts:?}");
+}
+
+/// A memory that was stored on purpose is found by its meaning and its age, without a common word.
+/// Only retained exchanges need a word of the query.
+#[test]
+fn a_stored_memory_is_recalled_without_a_matching_word() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let project = test_scope("no-common-word");
+    let store = |text: &str, tier: &str| {
+        let mut input = NewEpisodeInput::new(scope_key(&project), text);
+        input.embedding = Some(vec![1.0, 0.0]);
+        input.tier = tier.to_owned();
+        mem.insert_episode(input).expect("store").id
+    };
+    let memory = store("Automobiles need winter tyres", "episodic");
+    store("Lorries need winter tyres", "exchange");
+    let options = RecallOptions {
+        query_embedding: Some(vec![1.0, 0.0]),
+        ..RecallOptions::default()
+    };
+    let hits = mem
+        .recall(&project, "car maintenance", &options)
+        .expect("recall");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].episode.id, memory);
+    let voices: Vec<_> = hits[0].voice_scores.keys().copied().collect();
+    assert_eq!(voices, [PolyphonicVoice::Vector, PolyphonicVoice::Temporal]);
+}
+
 /// A failure in the middle of a promotion leaves nothing behind, so the next one starts afresh.
 #[test]
 fn a_failed_promotion_does_not_store_the_item_twice() {
