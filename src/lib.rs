@@ -327,7 +327,7 @@ impl MnemopiMemorySystem {
     }
 
     /// Validate that an incoming `RetentionRecord` is addressed to this memory backend
-    /// (`record.module_id == self.identity.module_id`), failing closed on mismatch (H13).
+    /// (`record.module_id == self.identity.module_id`), failing closed on mismatch.
     fn validate_retention_module(&self, record: &RetentionRecord) -> Result<(), SdkError> {
         if record.module_id != self.identity.module_id {
             return Err(SdkError::InvalidArgument(format!(

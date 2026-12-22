@@ -813,7 +813,7 @@ async fn test_5_oms_sdk_memory_system_compliance_and_hard_delete() {
 }
 
 #[test]
-fn h17_unicode_case_expansion_does_not_panic_in_relation_extraction_or_consolidation() {
+fn unicode_case_expansion_does_not_panic_in_relation_extraction_or_consolidation() {
     // Turkish dotted capital 'İ' (U+0130, 2 UTF-8 bytes) expands to 3 bytes under `.to_lowercase()`,
     // which previously shifted byte indices and panicked when slicing `sentence`.
     let r1 = extract_relations_from_text("İİ is x");
@@ -847,7 +847,7 @@ fn h17_unicode_case_expansion_does_not_panic_in_relation_extraction_or_consolida
 }
 
 #[tokio::test]
-async fn h18_cross_scope_identical_content_blobs_survive_sibling_delete_scope() {
+async fn cross_scope_identical_content_blobs_survive_sibling_delete_scope() {
     let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
     let scope_a = test_scope("tenant-scope-a");
     let scope_b = test_scope("tenant-scope-b");
@@ -888,7 +888,7 @@ async fn h18_cross_scope_identical_content_blobs_survive_sibling_delete_scope() 
 }
 
 #[test]
-fn m8_non_finite_floats_are_sanitized_before_sqlite_and_recall() {
+fn non_finite_floats_are_sanitized_before_sqlite_and_recall() {
     let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
     let scope = test_scope("nan-float-guard");
     let skey = scope_key(&scope);
@@ -953,9 +953,9 @@ fn m8_non_finite_floats_are_sanitized_before_sqlite_and_recall() {
     clippy::cast_precision_loss,
     reason = "scaled RRF scores are small integers that f64 represents exactly"
 )]
-fn h29_h30_single_active_belief_invariant_migration_and_kernel_wiring() {
+fn single_active_belief_invariant_migration_and_kernel_wiring() {
     let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
-    let scope = test_scope("h29-single-active-belief");
+    let scope = test_scope("single-active-belief");
     let skey = scope_key(&scope);
 
     let ep1 = mem
@@ -1018,7 +1018,7 @@ fn h29_h30_single_active_belief_invariant_migration_and_kernel_wiring() {
     assert_eq!(
         active_after_confirm.len(),
         1,
-        "H29: matching-stance confirmation must leave strictly 1 Active belief row; got {active_after_confirm:?}"
+        "matching-stance confirmation must leave strictly 1 Active belief row; got {active_after_confirm:?}"
     );
 
     // 2. Partial unique index `idx_beliefs_single_active` MUST reject raw duplicate Active rows!
@@ -1097,10 +1097,8 @@ fn h29_h30_single_active_belief_invariant_migration_and_kernel_wiring() {
 
     // 4. Legacy DB migration safely deduplicates pre-existing duplicate active rows BEFORE
     //    creating `idx_beliefs_single_active`.
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "oms-mnemopi-h29-mig-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("oms-mnemopi-mig-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
     let db_path = tmp_dir.join("legacy.sqlite3");
     {
@@ -1182,13 +1180,13 @@ fn h29_h30_single_active_belief_invariant_migration_and_kernel_wiring() {
 }
 
 #[tokio::test]
-async fn h13_h14_retain_exchange_rejects_mismatched_module_and_ingests_real_payload() {
+async fn retain_exchange_rejects_mismatched_module_and_ingests_real_payload() {
     let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
     let session_id = SessionId::new(404);
     let branch_id = BranchId::new(1);
     let scope = test_scope("retained-payload");
 
-    // 1. H13: Mismatched `record.module_id` MUST be rejected fail-closed!
+    // 1. Mismatched `record.module_id` MUST be rejected fail-closed!
     let wrong_key = IdempotencyKey::new("exchange:99:oms/memory-local").unwrap();
     let wrong_record = RetentionRecord {
         idempotency_key: wrong_key.clone(),
@@ -1209,7 +1207,7 @@ async fn h13_h14_retain_exchange_rejects_mismatched_module_and_ingests_real_payl
     assert!(!mem.is_retained(&wrong_key).unwrap());
     assert_eq!(mem.retention_count(session_id).unwrap(), 0);
 
-    // 2. H14: A payload without text must NOT become a memory with placeholder prose!
+    // 2. A payload without text must NOT become a memory with placeholder prose!
     let meta_only_key = IdempotencyKey::new("exchange:1:oms/memory-mnemopi").unwrap();
     let meta_only_record = RetentionRecord {
         idempotency_key: meta_only_key.clone(),
@@ -1229,7 +1227,7 @@ async fn h13_h14_retain_exchange_rejects_mismatched_module_and_ingests_real_payl
     let counts = mem.scope_counts(&scope).unwrap();
     assert_eq!((counts.working_memory, counts.episodic_memory), (0, 0));
 
-    // 3. H14: `retain_exchange` verifies digest & ingests real CanonicalMessage content!
+    // 3. `retain_exchange` verifies digest & ingests real CanonicalMessage content!
     let canonical_msg = CanonicalMessage {
         entry_id: 2,
         parent_entry_id: Some(1),

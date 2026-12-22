@@ -396,7 +396,7 @@ impl BeliefLedger {
                 surprise,
             )
         } else if let Some(prev) = prior_same {
-            // H29: Matching-stance confirmation reinforces the single active belief in place
+            // Matching-stance confirmation reinforces the single active belief in place
             // after validating the transition via the verified `oms_mnemopi_kernel` reducer,
             // guaranteeing strictly ONE `Active` row per `(scope_key, claim_key)`.
             let new_confidence = if confirmation {
