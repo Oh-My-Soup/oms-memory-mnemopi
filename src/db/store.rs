@@ -346,9 +346,11 @@ impl MnemopiStore {
              ON CONFLICT(scope_key) DO UPDATE SET deleted_at_ms = excluded.deleted_at_ms",
             params![skey, scope_json, now_i64],
         )?;
+        // The clock can have been set back since the last deletion, which must stay in force.
         tx.execute(
             "INSERT INTO scope_erasures (scope_key, erased_at_ms) VALUES (?1, ?2)
-             ON CONFLICT(scope_key) DO UPDATE SET erased_at_ms = excluded.erased_at_ms",
+             ON CONFLICT(scope_key) DO UPDATE
+                 SET erased_at_ms = MAX(scope_erasures.erased_at_ms, excluded.erased_at_ms)",
             params![skey, now_i64],
         )?;
         // FTS5 only marks deleted entries. Merging the index removes their words.

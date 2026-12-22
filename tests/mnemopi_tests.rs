@@ -1581,3 +1581,39 @@ fn confirmation_does_not_overwrite_unreadable_supporting_episodes() {
     assert_eq!(stored, "not json");
     assert_eq!(mem.list_beliefs(&skey).expect("list beliefs"), vec![first]);
 }
+
+/// The clock was ahead when the project was deleted, and is set back before the next deletion.
+#[tokio::test]
+async fn a_deletion_stays_in_force_after_the_clock_is_set_back() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let project = test_scope("clock-set-back");
+    mem.delete_scope(&project).await.expect("first deletion");
+    let far_ahead = 4_000_000_000_000_i64;
+    mem.store()
+        .lock()
+        .expect("lock sqlite")
+        .execute(
+            "UPDATE scope_erasures SET erased_at_ms = ?1 WHERE scope_key = ?2",
+            rusqlite::params![far_ahead, scope_key(&project)],
+        )
+        .expect("move the first deletion ahead");
+
+    mem.delete_scope(&project).await.expect("second deletion");
+    let payload = b"written before the first deletion";
+    let record = RetentionRecord {
+        idempotency_key: IdempotencyKey::new("ret:1:1:1:mnemopi").expect("valid key"),
+        exchange_entry_id: 1,
+        module_id: mem.module_identity().module_id.clone(),
+        session_id: SessionId::new(1),
+        branch_id: BranchId::new(1),
+        status: RetentionStatus::RetentionRequested,
+        payload_ref: payload_ref(payload),
+        created_at_unix_ms: 3_999_999_999_999,
+        acknowledged_at_unix_ms: None,
+    };
+    let late = mem
+        .retain_exchange(record, payload, &project)
+        .await
+        .expect_err("the first deletion must stay in force");
+    assert!(matches!(late, SdkError::MemoryDeleted(_)), "{late}");
+}
