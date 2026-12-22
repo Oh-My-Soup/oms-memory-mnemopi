@@ -8,7 +8,7 @@ use oms_contracts::SessionId;
 use oms_mnemopi_kernel::{
     DEFAULT_RRF_K, NUM_POLYPHONIC_VOICES, RRF_SCALE, SCORE_SCALE, fuse_five_voices, rrf_term,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -18,7 +18,7 @@ use crate::{
         cosine_similarity, get_episode_conn, hash_ngram_embed, map_episode_row, normalize_vector,
         now_unix_ms, sanitize_finite_f64, tokenize_words, u64_to_i64,
     },
-    rewards::{RewardLedger, WILSON_Z_95},
+    rewards::RewardLedger,
 };
 
 /// Standard RRF constant (`1 / (k + rank)`), matching `POLYPHONIC_RRF_K = 60`.
@@ -430,8 +430,6 @@ pub fn polyphonic_recall(
             (0.0, 1.0)
         };
 
-        // Ensure WILSON_Z_95 is kept consistent with reward entries.
-        let _ = WILSON_Z_95;
         let raw_final = rrf_score * belief_factor * reward_mult;
         let final_score = if raw_final.is_finite() {
             raw_final
@@ -476,22 +474,37 @@ pub fn polyphonic_recall(
     .map(|(hit, _)| hit)
     .collect();
 
-    // Record recall access timestamps and counts on returned episodes.
     let now_i64 = u64_to_i64(now_ms, "last_accessed_ms")?;
-    for hit in &selected {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "access statistics are best-effort and must not fail a completed recall"
-        )]
-        let _ = conn.execute(
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "access statistics are best-effort and must not fail a completed recall"
+    )]
+    let _ = record_access(conn, &selected, now_i64);
+
+    Ok(selected)
+}
+
+/// Record when the episodes of `hits` were recalled, and how often. One transaction, because each
+/// one waits for the disk, and for other processes that write.
+fn record_access(
+    conn: &mut Connection,
+    hits: &[RecallHit],
+    now_ms: i64,
+) -> Result<(), MnemopiError> {
+    if hits.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for hit in hits {
+        tx.execute(
             "UPDATE episodic_memory
              SET last_accessed_ms = ?1, access_count = access_count + 1
              WHERE id = ?2",
-            params![now_i64, hit.episode.id],
-        );
+            params![now_ms, hit.episode.id],
+        )?;
     }
-
-    Ok(selected)
+    tx.commit()?;
+    Ok(())
 }
 
 /// Voice 1: SQLite FTS5 BM25 retrieval over `fts_episodes`.
