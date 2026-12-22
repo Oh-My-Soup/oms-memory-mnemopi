@@ -388,9 +388,6 @@ pub fn edit_memory(
                     "updated episode content must not be empty".to_owned(),
                 ));
             }
-            let existing = get_episode_conn(conn, &episode_id)?.ok_or_else(|| {
-                MnemopiError::NotFound(format!("episode `{episode_id}` not found"))
-            })?;
             let emb = match new_embedding {
                 Some(vector) => normalize_vector(&vector)
                     .unwrap_or_else(|| hash_ngram_embed(&new_content, DEFAULT_EMBEDDING_DIM)),
@@ -403,6 +400,9 @@ pub fn edit_memory(
             let now_i64 = u64_to_i64(now_unix_ms(), "last_accessed_ms")?;
 
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let existing = get_episode_conn(&tx, &episode_id)?.ok_or_else(|| {
+                MnemopiError::NotFound(format!("episode `{episode_id}` not found"))
+            })?;
             tx.execute(
                 "INSERT OR IGNORE INTO contribution_blobs (scope_key, blob_ref, sha256_hex, bytes)
                  VALUES (?1, ?2, ?3, ?4)",
@@ -448,14 +448,16 @@ pub fn edit_memory(
             })
         }
         MemoryEditOp::Forget { episode_id } => {
-            let _existing = get_episode_conn(conn, &episode_id)?.ok_or_else(|| {
-                MnemopiError::NotFound(format!("episode `{episode_id}` not found"))
-            })?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute(
+            let found = tx.execute(
                 "UPDATE episodic_memory SET forgotten = 1 WHERE id = ?1",
                 params![episode_id],
             )?;
+            if found == 0 {
+                return Err(MnemopiError::NotFound(format!(
+                    "episode `{episode_id}` not found"
+                )));
+            }
             tx.execute(
                 "DELETE FROM fts_episodes WHERE episode_id = ?1",
                 params![episode_id],
@@ -482,7 +484,8 @@ pub fn edit_memory(
             })
         }
         MemoryEditOp::Invalidate { episode_id, reason } => {
-            let existing = get_episode_conn(conn, &episode_id)?.ok_or_else(|| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let existing = get_episode_conn(&tx, &episode_id)?.ok_or_else(|| {
                 MnemopiError::NotFound(format!("episode `{episode_id}` not found"))
             })?;
             let mut meta = match existing.metadata {
@@ -495,7 +498,6 @@ pub fn edit_memory(
             );
             let meta_json = serde_json::to_string(&serde_json::Value::Object(meta))?;
 
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
                 "UPDATE episodic_memory SET invalidated = 1, metadata_json = ?1 WHERE id = ?2",
                 params![meta_json, episode_id],
