@@ -266,40 +266,34 @@ pub(super) fn configure_and_init_schema(
          COMMIT;",
     )?;
     add_retained_text_column(conn)?;
+    keep_one_active_belief(conn)
+}
 
-    // Idempotent H29 schema migration: ensure `superseded_by` and `supporting_episodes_json`
-    // exist on pre-existing DBs, normalize status casing, safely supersede any older duplicate
-    // active rows per `(scope_key, claim_key)`, and enforce the single-active-belief invariant
-    // via a partial unique index.
-    let existing_belief_cols: Vec<String> = {
-        let mut stmt = conn.prepare("PRAGMA table_info(belief_ledger)")?;
-        let cols: Vec<String> = stmt
-            .query_map([], |row| row.get::<_, String>(1))?
-            .collect::<Result<Vec<_>, _>>()?;
-        cols
-    };
-    if !existing_belief_cols
-        .iter()
-        .any(|column| column == "superseded_by")
-    {
-        conn.execute(
+/// Bring the beliefs of older builds up to date: add the columns that they lack, write each status
+/// in one spelling, and allow one active belief for a claim. Of several active ones the newest stays.
+///
+/// All of it is one transaction, because two processes can open an old database at the same time.
+fn keep_one_active_belief(conn: &Connection) -> Result<(), MnemopiError> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let columns = tx
+        .prepare("PRAGMA table_info(belief_ledger)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let has_column = |name: &str| columns.iter().any(|column| column == name);
+    if !has_column("superseded_by") {
+        tx.execute(
             "ALTER TABLE belief_ledger ADD COLUMN superseded_by TEXT",
             [],
         )?;
     }
-    if !existing_belief_cols
-        .iter()
-        .any(|column| column == "supporting_episodes_json")
-    {
-        conn.execute(
+    if !has_column("supporting_episodes_json") {
+        tx.execute(
             "ALTER TABLE belief_ledger ADD COLUMN supporting_episodes_json TEXT NOT NULL DEFAULT '[]'",
             [],
         )?;
     }
-    conn.execute_batch(
-        "BEGIN IMMEDIATE;
-
-         UPDATE belief_ledger
+    tx.execute_batch(
+        "UPDATE belief_ledger
          SET status = 'Active'
          WHERE lower(status) = 'active' AND status != 'Active';
 
@@ -339,9 +333,8 @@ pub(super) fn configure_and_init_schema(
 
          CREATE UNIQUE INDEX IF NOT EXISTS idx_beliefs_single_active
              ON belief_ledger(scope_key, claim_key)
-             WHERE lower(status) = 'active';
-
-         COMMIT;",
+             WHERE lower(status) = 'active';",
     )?;
+    tx.commit()?;
     Ok(())
 }
