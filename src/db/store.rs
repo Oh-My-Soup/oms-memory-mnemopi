@@ -16,7 +16,10 @@ use super::{
         get_episode_conn, insert_episode_conn, insert_fact_conn, insert_triple_conn,
         map_episode_row, now_unix_ms, u64_to_i64,
     },
-    schema::{configure_and_init_schema, harden_sqlite_db_files, prepare_private_sqlite_file},
+    schema::{
+        configure_and_init_schema, harden_sqlite_db_files, prepare_private_sqlite_file,
+        truncate_wal,
+    },
     scope::scope_key,
 };
 
@@ -277,7 +280,8 @@ impl MnemopiStore {
         Ok(bytes)
     }
 
-    /// Hard-delete ALL rows across EVERY table (including `fts_episodes`) for `scope`.
+    /// Hard-delete ALL rows across EVERY table (including `fts_episodes`) for `scope`, and remove
+    /// their bytes from the index and the write-ahead log.
     pub fn delete_scope_hard(&self, scope: &ExecutionContextScope) -> Result<(), MnemopiError> {
         let skey = scope_key(scope);
         let scope_json = serde_json::to_string(scope)?;
@@ -341,9 +345,19 @@ impl MnemopiStore {
              ON CONFLICT(scope_key) DO UPDATE SET deleted_at_ms = excluded.deleted_at_ms",
             params![skey, scope_json, now_i64],
         )?;
+        tx.execute(
+            "INSERT INTO scope_erasures (scope_key, erased_at_ms) VALUES (?1, ?2)
+             ON CONFLICT(scope_key) DO UPDATE SET erased_at_ms = excluded.erased_at_ms",
+            params![skey, now_i64],
+        )?;
+        // FTS5 only marks deleted entries. Merging the index removes their words.
+        tx.execute(
+            "INSERT INTO fts_episodes (fts_episodes) VALUES ('optimize')",
+            [],
+        )?;
 
         tx.commit()?;
-        Ok(())
+        truncate_wal(&conn)
     }
 
     /// Return whether a scope currently has a deletion tombstone.

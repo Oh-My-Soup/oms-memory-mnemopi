@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use oms_contracts::SessionId;
 use oms_mnemopi_kernel::{
     DEFAULT_RRF_K, NUM_POLYPHONIC_VOICES, RRF_SCALE, SCORE_SCALE, fuse_five_voices, rrf_term,
 };
@@ -13,9 +14,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     beliefs::{BeliefLedger, EpisodeBeliefStatus},
     db::{
-        DEFAULT_EMBEDDING_DIM, Episode, MnemopiError, canonical_text, cosine_similarity,
-        get_episode_conn, hash_ngram_embed, map_episode_row, normalize_vector, now_unix_ms,
-        sanitize_finite_f64, tokenize_words, u64_to_i64,
+        DEFAULT_EMBEDDING_DIM, EXCHANGE_TIER, Episode, MnemopiError, canonical_text,
+        cosine_similarity, get_episode_conn, hash_ngram_embed, map_episode_row, normalize_vector,
+        now_unix_ms, sanitize_finite_f64, tokenize_words, u64_to_i64,
     },
     rewards::{RewardLedger, WILSON_Z_95},
 };
@@ -34,6 +35,8 @@ pub const GRAPH_VOICE_MAX_DEPTH: usize = 2;
 pub const GRAPH_VOICE_MAX_FRONTIER: usize = 32;
 /// Maximum results returned by a single voice before fusion.
 pub const VOICE_MAX_RESULTS: usize = 64;
+/// Distinct words of a query that the full-text voice searches for. A query can be a long prompt.
+const FTS_MAX_QUERY_TERMS: usize = 64;
 
 /// Common English stop words filtered when extracting graph/fact query seeds.
 const STOP_WORDS: &[&str] = &[
@@ -81,6 +84,8 @@ pub struct RecallOptions {
     pub min_vector_cosine: f64,
     pub suppress_contradicted: bool,
     pub apply_reward_rerank: bool,
+    /// Leave out retained exchanges of this session, because its transcript already has them.
+    pub exclude_session: Option<SessionId>,
 }
 
 impl Default for RecallOptions {
@@ -96,6 +101,7 @@ impl Default for RecallOptions {
             min_vector_cosine: 0.05,
             suppress_contradicted: true,
             apply_reward_rerank: true,
+            exclude_session: None,
         }
     }
 }
@@ -120,23 +126,26 @@ pub struct RecallHit {
 }
 
 /// Token Jaccard similarity in `[0.0, 1.0]` between two text strings (parity with `mmr.ts`).
+pub fn jaccard_similarity(text_a: &str, text_b: &str) -> f64 {
+    word_set_similarity(&word_set(text_a), &word_set(text_b))
+}
+
+fn word_set(text: &str) -> BTreeSet<String> {
+    tokenize_words(text)
+        .into_iter()
+        .filter(|word| word.len() >= 2)
+        .collect()
+}
+
 #[expect(
     clippy::cast_precision_loss,
     reason = "word counts of in-memory strings stay far below 2^53"
 )]
-pub fn jaccard_similarity(text_a: &str, text_b: &str) -> f64 {
-    let words_a: BTreeSet<String> = tokenize_words(text_a)
-        .into_iter()
-        .filter(|w| w.len() >= 2)
-        .collect();
-    let words_b: BTreeSet<String> = tokenize_words(text_b)
-        .into_iter()
-        .filter(|w| w.len() >= 2)
-        .collect();
+fn word_set_similarity(words_a: &BTreeSet<String>, words_b: &BTreeSet<String>) -> f64 {
     if words_a.is_empty() || words_b.is_empty() {
         return 0.0;
     }
-    let intersection = words_a.intersection(&words_b).count();
+    let intersection = words_a.intersection(words_b).count();
     let union = words_a.len() + words_b.len() - intersection;
     if union == 0 {
         0.0
@@ -179,45 +188,46 @@ where
     };
     let max_score = safe_score(top).max(1e-12);
     let mut selected: Vec<T> = Vec::with_capacity(top_k.min(candidates.len()));
-    let mut remaining = candidates;
+    // Each candidate with its highest similarity to any selected item.
+    let mut remaining: Vec<(T, f64)> = candidates
+        .into_iter()
+        .map(|candidate| (candidate, 0.0))
+        .collect();
 
-    let first = remaining.remove(0);
+    let (first, _) = remaining.remove(0);
     selected.push(first);
 
-    while !remaining.is_empty() && selected.len() < top_k {
-        // Filter out near-duplicates of already-selected items when a threshold is configured.
-        if let Some(thresh) = near_duplicate_threshold {
-            remaining.retain(|cand| {
-                !selected.iter().any(|prior| {
-                    let sim = sanitize_finite_f64(similarity_fn(cand, prior), 0.0, 0.0, 1.0);
-                    sim > thresh
-                })
-            });
-            if remaining.is_empty() {
-                break;
+    while selected.len() < top_k {
+        let Some(newest) = selected.last() else {
+            break;
+        };
+        for (cand, max_sim) in &mut remaining {
+            let sim = sanitize_finite_f64(similarity_fn(cand, newest), 0.0, 0.0, 1.0);
+            if sim > *max_sim {
+                *max_sim = sim;
             }
         }
+        // Filter out near-duplicates of already-selected items when a threshold is configured.
+        if let Some(thresh) = near_duplicate_threshold {
+            remaining.retain(|(_, max_sim)| *max_sim <= thresh);
+        }
 
-        let mut best_idx = 0;
+        let mut best_idx = None;
         let mut best_mmr = f64::NEG_INFINITY;
 
-        for (idx, cand) in remaining.iter().enumerate() {
-            let mut max_sim = 0.0_f64;
-            for prior in &selected {
-                let sim = sanitize_finite_f64(similarity_fn(cand, prior), 0.0, 0.0, 1.0);
-                if sim > max_sim {
-                    max_sim = sim;
-                }
-            }
+        for (idx, (cand, max_sim)) in remaining.iter().enumerate() {
             let rel_norm = sanitize_finite_f64(safe_score(cand) / max_score, 0.0, 0.0, 1.0);
             let mmr = lambda * rel_norm - (1.0 - lambda) * max_sim;
             if mmr > best_mmr {
                 best_mmr = mmr;
-                best_idx = idx;
+                best_idx = Some(idx);
             }
         }
 
-        let chosen = remaining.remove(best_idx);
+        let Some(best_idx) = best_idx else {
+            break;
+        };
+        let (chosen, _) = remaining.remove(best_idx);
         selected.push(chosen);
     }
 
@@ -346,7 +356,7 @@ pub fn polyphonic_recall(
     }
     let now_ms = options.now_ms.unwrap_or_else(now_unix_ms);
 
-    let v_fts = fts_voice(conn, scope_key, query)?;
+    let v_fts = fts_voice_excluding(conn, scope_key, query, options.exclude_session)?;
     let v_vec = vector_voice(
         conn,
         scope_key,
@@ -377,6 +387,11 @@ pub fn polyphonic_recall(
             continue;
         };
         if episode.forgotten || episode.invalidated || episode.scope_key != scope_key {
+            continue;
+        }
+        // A scope has many retained exchanges. Recency or a loose vector match alone would add
+        // unrelated talk to every prompt, so one of the words has to match.
+        if episode.tier == EXCHANGE_TIER && !voice_scores.contains_key(&PolyphonicVoice::Fts) {
             continue;
         }
 
@@ -431,14 +446,24 @@ pub fn polyphonic_recall(
             .then_with(|| lhs.episode.id.cmp(&rhs.episode.id))
     });
 
-    let selected = mmr_rerank(
-        hydrated,
+    let with_words: Vec<(RecallHit, BTreeSet<String>)> = hydrated
+        .into_iter()
+        .map(|hit| {
+            let words = word_set(&hit.episode.content);
+            (hit, words)
+        })
+        .collect();
+    let selected: Vec<RecallHit> = mmr_rerank(
+        with_words,
         options.top_k,
         options.mmr_lambda,
         options.near_duplicate_jaccard,
-        |hit| hit.score,
-        |lhs, rhs| jaccard_similarity(&lhs.episode.content, &rhs.episode.content),
-    );
+        |(hit, _)| hit.score,
+        |(_, lhs), (_, rhs)| word_set_similarity(lhs, rhs),
+    )
+    .into_iter()
+    .map(|(hit, _)| hit)
+    .collect();
 
     // Record recall access timestamps and counts on returned episodes.
     let now_i64 = u64_to_i64(now_ms, "last_accessed_ms")?;
@@ -459,17 +484,35 @@ pub fn polyphonic_recall(
 }
 
 /// Voice 1: SQLite FTS5 BM25 retrieval over `fts_episodes`.
-#[expect(
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    reason = "VOICE_MAX_RESULTS is 64 and bounds both the SQL limit and the row ranks"
-)]
 pub fn fts_voice(
     conn: &Connection,
     scope_key: &str,
     query: &str,
 ) -> Result<Vec<VoiceHit>, MnemopiError> {
-    let tokens = tokenize_words(query);
+    fts_voice_excluding(conn, scope_key, query, None)
+}
+
+/// [`fts_voice`] without the retained exchanges of `exclude_session`.
+#[expect(
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    reason = "VOICE_MAX_RESULTS is 64 and bounds both the SQL limit and the row ranks"
+)]
+fn fts_voice_excluding(
+    conn: &Connection,
+    scope_key: &str,
+    query: &str,
+    exclude_session: Option<SessionId>,
+) -> Result<Vec<VoiceHit>, MnemopiError> {
+    let mut tokens = tokenize_words(query);
+    // Common words match almost every exchange. A query of nothing else searches only the memories
+    // that were stored on purpose.
+    let has_content_words = tokens
+        .iter()
+        .any(|tok| tok.len() >= 2 && !is_stop_word(tok));
+    if has_content_words {
+        tokens.retain(|tok| !is_stop_word(tok));
+    }
     if tokens.is_empty() {
         return Ok(Vec::new());
     }
@@ -480,6 +523,9 @@ pub fn fts_voice(
         if tok.len() >= 2 && unique_terms.insert(tok.clone()) {
             let escaped = tok.replace('"', "\"\"");
             clauses.push(format!("\"{escaped}\""));
+            if clauses.len() == FTS_MAX_QUERY_TERMS {
+                break;
+            }
         }
     }
     if clauses.is_empty() {
@@ -495,11 +541,24 @@ pub fn fts_voice(
            AND e.scope_key = ?2
            AND e.forgotten = 0
            AND e.invalidated = 0
+           AND (e.tier != ?4
+                OR (?5 AND (?6 IS NULL
+                            OR json_extract(e.metadata_json, '$.session_id') IS NOT ?6)))
          ORDER BY bm25_rank ASC, e.id ASC
          LIMIT ?3",
     )?;
+    let excluded_id = exclude_session
+        .map(|session_id| u64_to_i64(session_id.as_u64(), "session_id"))
+        .transpose()?;
     let rows = stmt.query_map(
-        params![fts_query, scope_key, VOICE_MAX_RESULTS as i64],
+        params![
+            fts_query,
+            scope_key,
+            VOICE_MAX_RESULTS as i64,
+            EXCHANGE_TIER,
+            has_content_words,
+            excluded_id
+        ],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)),
     )?;
 

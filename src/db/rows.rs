@@ -3,7 +3,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use oms_contracts::{BlobRef, ContentDigest};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{
     embedding::{
@@ -49,6 +49,18 @@ pub(crate) fn insert_episode_conn(
     conn: &mut Connection,
     input: NewEpisodeInput,
 ) -> Result<Episode, MnemopiError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let episode = insert_episode_tx(&tx, input, None)?;
+    tx.commit()?;
+    Ok(episode)
+}
+
+/// Insert an episode. A prompt gets `recalled_text` in place of the content, if it is set.
+pub(super) fn insert_episode_tx(
+    tx: &Transaction<'_>,
+    input: NewEpisodeInput,
+    recalled_text: Option<&str>,
+) -> Result<Episode, MnemopiError> {
     if input.scope_key.trim().is_empty() {
         return Err(MnemopiError::InvalidArgument(
             "scope_key must not be empty".to_owned(),
@@ -76,18 +88,19 @@ pub(crate) fn insert_episode_conn(
     let binary_vec = encode_binary_sign_vector(&embedding);
 
     let content_digest = ContentDigest::sha256_of(input.content.as_bytes());
-    let blob_ref = BlobRef::new(format!("blob:sha256:{}", content_digest.as_hex()))?;
+    let blob_bytes = recalled_text.unwrap_or(&input.content).as_bytes();
+    let blob_digest = ContentDigest::sha256_of(blob_bytes);
+    let blob_ref = BlobRef::new(format!("blob:sha256:{}", blob_digest.as_hex()))?;
     let metadata_json = serde_json::to_string(&input.metadata)?;
 
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "INSERT OR IGNORE INTO contribution_blobs (scope_key, blob_ref, sha256_hex, bytes)
          VALUES (?1, ?2, ?3, ?4)",
         params![
             input.scope_key,
             blob_ref.as_str(),
-            content_digest.as_hex(),
-            input.content.as_bytes(),
+            blob_digest.as_hex(),
+            blob_bytes,
         ],
     )?;
     tx.execute(
@@ -119,7 +132,6 @@ pub(crate) fn insert_episode_conn(
         "DELETE FROM deleted_scopes WHERE scope_key = ?1",
         params![input.scope_key],
     )?;
-    tx.commit()?;
 
     Ok(Episode {
         id,

@@ -11,7 +11,9 @@ oms-next module enable mnemopi --apply
 - Select it with `memory = "mnemopi"` in `~/.config/oms-next/config.toml`, or `--memory mnemopi`. This is the default when the module is compiled in. `off` disables memory.
 - The database is `mnemopi.sqlite` in the data directory: `$XDG_DATA_HOME/oms-next`, or `~/.local/share/oms-next` if that is unset. `--data-dir` overrides it.
 - Vectors are computed locally by hashing n-grams, with no embedding service.
-- `oms-next` currently logs which exchanges it retained but does not turn them into recallable memories.
+- What you and the assistant say in a session is stored for the project, and later sessions of the same project recall the parts that match a prompt. A prompt gets at most five such messages.
+- At most 2 KiB of a message and the newest 4,000 messages of a project are kept. Tool output is logged but never recalled.
+- Deleting the memory of a project removes its rows and overwrites their bytes in the database, the full-text index and the write-ahead log.
 
 ## Development
 

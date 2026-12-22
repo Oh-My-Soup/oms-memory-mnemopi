@@ -19,6 +19,7 @@ pub use error::MnemopiError;
 pub use records::{
     Episode, FactRecord, NewEpisodeInput, ScopeTableCounts, TripleRecord, WorkingMemoryItem,
 };
+pub(crate) use retention::EXCHANGE_TIER;
 pub use retention::extract_retention_payload_text;
 pub use rows::now_unix_ms;
 pub(crate) use rows::{

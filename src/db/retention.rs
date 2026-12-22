@@ -1,26 +1,24 @@
-//! Retained exchanges and the text they add to working memory.
+//! Retained exchanges and the episodes made from them.
 
 use oms_contracts::{
-    CanonicalMessage, ContentBlock, ExecutionContextScope, IdempotencyKey, PromptRegion,
-    RetentionRecord, SessionId, ToolOutcome,
+    CanonicalMessage, ContentBlock, ContentDigest, ExecutionContextScope, IdempotencyKey,
+    PromptRegion, RetentionRecord, SessionId, ToolOutcome,
 };
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use sha2::{Digest, Sha256};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{
-    embedding::{
-        DEFAULT_EMBEDDING_DIM, encode_binary_sign_vector, encode_f32_blob, hash_ngram_embed,
-    },
+    embedding::{DEFAULT_EMBEDDING_DIM, hash_ngram_embed},
     error::MnemopiError,
-    rows::{now_unix_ms, u64_to_i64},
-    scope::{region_to_db, scope_key},
+    records::NewEpisodeInput,
+    rows::{insert_episode_tx, now_unix_ms, u64_to_i64},
+    scope::scope_key,
     store::MnemopiStore,
 };
 
 /// Extract clean human-readable text (and optional message role) from canonical
 /// exchange payload bytes (`CanonicalMessage` JSON, JSON object with `content`/`text`/`summary`,
 /// or plain UTF-8 text). Returns `None` if no meaningful text is present so callers never
-/// fabricate bogus placeholder prose into `working_memory`.
+/// store placeholder prose as a memory.
 pub fn extract_retention_payload_text(bytes: &[u8]) -> Option<(String, Option<String>)> {
     if bytes.is_empty() {
         return None;
@@ -82,163 +80,166 @@ pub fn extract_retention_payload_text(bytes: &[u8]) -> Option<(String, Option<St
     Some((trimmed.to_owned(), None))
 }
 
-impl MnemopiStore {
-    /// Record a `RetentionRecord` idempotently by `idempotency_key`.
-    /// Returns `Ok(true)` if newly inserted, `Ok(false)` if already present.
-    pub fn record_retention_idempotent(
-        &self,
-        record: &RetentionRecord,
-    ) -> Result<bool, MnemopiError> {
-        self.record_retention_idempotent_with_payload(record, None)
-    }
+/// Tier of an episode that holds a message of a retained exchange.
+pub(crate) const EXCHANGE_TIER: &str = "exchange";
 
-    /// Record a `RetentionRecord` idempotently by `idempotency_key`, optionally ingesting
-    /// the real canonical exchange `payload_bytes` into `contribution_blobs` and `working_memory`.
+/// Text that is kept of one message. Recall puts it into prompts, so it is short.
+const MAX_RETAINED_TEXT_BYTES: usize = 2 * 1024;
+
+/// Retained messages that a scope can hold. Beyond it, the oldest are removed.
+const MAX_RETAINED_RECORDS_PER_SCOPE: usize = 4_000;
+
+/// First bytes of `text`, cut between two characters.
+fn excerpt(text: &str) -> String {
+    if text.len() <= MAX_RETAINED_TEXT_BYTES {
+        return text.to_owned();
+    }
+    let head = text
+        .get(..text.floor_char_boundary(MAX_RETAINED_TEXT_BYTES))
+        .unwrap_or_default();
+    format!("{head} [cut]")
+}
+
+impl MnemopiStore {
+    /// Store a message of a retained exchange in `scope`, idempotently by `idempotency_key`.
+    /// Returns `Ok(true)` if it was stored now, `Ok(false)` if it was already present.
     ///
-    /// - When `payload_bytes` is provided and `record.payload_ref` uses `blob:sha256:<hex>`,
-    ///   verifies the SHA-256 digest fail-closed before persisting.
-    /// - Never fabricates bogus placeholder prose into `working_memory` when real payload bytes
-    ///   are unavailable; stages `working_memory` only when real readable text can be extracted
-    ///   from `payload_bytes` or an already-stored scoped blob matching `record.payload_ref`.
+    /// - Fails unless `payload_bytes` match the digest in `record.payload_ref`, and if the scope
+    ///   was deleted after the exchange.
+    /// - Text of the user and the assistant becomes an episode that recall finds. Tool output is
+    ///   kept in `retention_log` only: it can come from a web page or a foreign file, which must
+    ///   not speak to later sessions as a memory.
+    /// - At most 2 KiB of a message and the newest 4,000 messages of a scope are kept.
     pub fn record_retention_idempotent_with_payload(
         &self,
         record: &RetentionRecord,
-        payload_bytes: Option<&[u8]>,
+        payload_bytes: &[u8],
+        scope: &ExecutionContextScope,
     ) -> Result<bool, MnemopiError> {
-        if let Some(bytes) = payload_bytes {
-            if let Some(expected_hex) = record.payload_ref.as_str().strip_prefix("blob:sha256:") {
-                let actual_hex = hex::encode(Sha256::digest(bytes));
-                if !actual_hex.eq_ignore_ascii_case(expected_hex) {
-                    return Err(MnemopiError::InvalidArgument(format!(
-                        "retention payload digest mismatch for `{}`: expected `{expected_hex}`, got `{actual_hex}`",
-                        record.payload_ref
-                    )));
-                }
-            }
+        let payload_ref = format!(
+            "blob:sha256:{}",
+            ContentDigest::sha256_of(payload_bytes).as_hex()
+        );
+        if record.payload_ref.as_str() != payload_ref {
+            return Err(MnemopiError::InvalidArgument(format!(
+                "retention payload digest mismatch for `{}`: got `{payload_ref}`",
+                record.payload_ref
+            )));
         }
 
-        let session_scope = ExecutionContextScope::Session {
-            session_id: record.session_id,
-            branch_id: record.branch_id,
-        };
-        let skey = scope_key(&session_scope);
+        let skey = scope_key(scope);
         let sid_i64 = u64_to_i64(record.session_id.as_u64(), "session_id")?;
         let bid_i64 = u64_to_i64(record.branch_id.as_u64(), "branch_id")?;
         let entry_i64 = u64_to_i64(record.exchange_entry_id, "exchange_entry_id")?;
+        let created_i64 = u64_to_i64(record.created_at_unix_ms, "created_at_unix_ms")?;
         let now_i64 = u64_to_i64(now_unix_ms(), "retained_at_ms")?;
         let record_json = serde_json::to_string(record)?;
 
+        let extracted = extract_retention_payload_text(payload_bytes);
+        let (text, role) = match &extracted {
+            Some((text, role)) => (excerpt(text), role.as_deref()),
+            None => (String::new(), None),
+        };
+        let is_recalled = !text.is_empty() && matches!(role, None | Some("user" | "assistant"));
+        // Outside of the transaction, because it takes the most time.
+        let embedding = is_recalled.then(|| hash_ngram_embed(&text, DEFAULT_EMBEDDING_DIM));
+        // The episode has the text of a recalled message.
+        let logged_text = if is_recalled { "" } else { text.as_str() };
+
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let erased_later: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM scope_erasures WHERE scope_key = ?1 AND erased_at_ms > ?2",
+                params![skey, created_i64],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if erased_later.is_some() {
+            return Err(MnemopiError::InvalidArgument(format!(
+                "retention record `{}` is older than the deletion of its memory scope",
+                record.idempotency_key
+            )));
+        }
+
+        // Session IDs start again when the session database is replaced, so a known key can name
+        // another exchange. It is stored under a key of its own.
+        let known_ref: Option<String> = tx
+            .query_row(
+                "SELECT payload_ref FROM retention_log WHERE idempotency_key = ?1",
+                params![record.idempotency_key.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let stored_key = match known_ref {
+            Some(known) if known != payload_ref => {
+                format!("{}#{payload_ref}", record.idempotency_key)
+            }
+            _ => record.idempotency_key.as_str().to_owned(),
+        };
+
+        // Older builds logged the record without its text.
         let changed = tx.execute(
-            "INSERT OR IGNORE INTO retention_log
+            "INSERT INTO retention_log
                 (idempotency_key, scope_key, session_id, branch_id, exchange_entry_id,
-                 module_id, payload_ref, record_json, retained_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 module_id, payload_ref, record_json, retained_at_ms, retained_text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT (idempotency_key) DO UPDATE
+                 SET scope_key = excluded.scope_key, retained_text = excluded.retained_text
+                 WHERE retention_log.retained_text IS NULL",
             params![
-                record.idempotency_key.as_str(),
+                stored_key,
                 skey,
                 sid_i64,
                 bid_i64,
                 entry_i64,
                 record.module_id.as_str(),
-                record.payload_ref.as_str(),
+                payload_ref,
                 record_json,
                 now_i64,
+                logged_text,
             ],
         )?;
-
-        // Resolve real payload bytes either from the caller or an existing scoped blob.
-        let effective_payload: Option<Vec<u8>> = if let Some(bytes) = payload_bytes {
-            let sha_hex = hex::encode(Sha256::digest(bytes));
-            tx.execute(
-                "INSERT OR IGNORE INTO contribution_blobs (scope_key, blob_ref, sha256_hex, bytes)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![skey, record.payload_ref.as_str(), sha_hex, bytes],
-            )?;
-            Some(bytes.to_vec())
-        } else {
-            let row: Option<(String, Vec<u8>)> = tx
-                .query_row(
-                    "SELECT sha256_hex, bytes
-                     FROM contribution_blobs
-                     WHERE scope_key = ?1 AND blob_ref = ?2",
-                    params![skey, record.payload_ref.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            match row {
-                Some((stored_hex, bytes)) => {
-                    let actual_hex = hex::encode(Sha256::digest(&bytes));
-                    if actual_hex == stored_hex {
-                        Some(bytes)
-                    } else {
-                        return Err(MnemopiError::Internal(format!(
-                            "contribution blob integrity mismatch for `{}`",
-                            record.payload_ref
-                        )));
-                    }
-                }
-                None => None,
-            }
-        };
-
-        if let Some(bytes) = effective_payload.as_deref() {
-            if let Some((content, role)) = extract_retention_payload_text(bytes) {
-                let wm_id = format!("ret:{}", record.idempotency_key.as_str());
-                let emb = hash_ngram_embed(&content, DEFAULT_EMBEDDING_DIM);
-                let emb_blob = encode_f32_blob(&emb);
-                let bin_vec = encode_binary_sign_vector(&emb);
-                let mut meta = serde_json::Map::new();
-                meta.insert(
-                    "idempotency_key".to_owned(),
-                    serde_json::Value::String(record.idempotency_key.as_str().to_owned()),
-                );
-                meta.insert(
-                    "exchange_entry_id".to_owned(),
-                    serde_json::Value::from(record.exchange_entry_id),
-                );
-                meta.insert(
-                    "module_id".to_owned(),
-                    serde_json::Value::String(record.module_id.as_str().to_owned()),
-                );
-                meta.insert(
-                    "payload_ref".to_owned(),
-                    serde_json::Value::String(record.payload_ref.as_str().to_owned()),
-                );
-                meta.insert("has_payload".to_owned(), serde_json::Value::Bool(true));
-                if let Some(speaker) = role {
-                    meta.insert("role".to_owned(), serde_json::Value::String(speaker));
-                }
-                tx.execute(
-                    "INSERT OR IGNORE INTO working_memory
-                        (id, scope_key, session_id, content, importance, created_at_ms, consolidated,
-                         placement, metadata_json, embedding_blob, binary_vec)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10)",
-                    params![
-                        wm_id,
-                        skey,
-                        record.session_id.to_string(),
-                        content,
-                        0.6_f64,
-                        now_i64,
-                        region_to_db(PromptRegion::TurnLocalRecall),
-                        serde_json::Value::Object(meta).to_string(),
-                        emb_blob,
-                        bin_vec,
-                    ],
-                )?;
-            }
+        if changed == 0 {
+            return Ok(false);
         }
 
-        if changed > 0 {
-            tx.execute(
-                "DELETE FROM deleted_scopes WHERE scope_key = ?1",
-                params![skey],
+        if is_recalled {
+            let introduction = match role {
+                Some("user") => "The user said in an earlier session:",
+                Some(_) => "The assistant said in an earlier session:",
+                None => "From an earlier session:",
+            };
+            let recalled_text = format!("{introduction}\n{text}");
+            insert_episode_tx(
+                &tx,
+                NewEpisodeInput {
+                    id: Some(episode_id(&stored_key)),
+                    scope_key: skey.clone(),
+                    content: text,
+                    tier: EXCHANGE_TIER.to_owned(),
+                    importance: 0.5,
+                    created_at_ms: Some(record.created_at_unix_ms),
+                    embedding,
+                    placement: PromptRegion::TurnLocalRecall,
+                    metadata: serde_json::json!({
+                        "session_id": record.session_id.as_u64(),
+                        "branch_id": record.branch_id.as_u64(),
+                        "exchange_entry_id": record.exchange_entry_id,
+                        "payload_ref": payload_ref,
+                        "role": role,
+                    }),
+                },
+                Some(&recalled_text),
             )?;
         }
+        tx.execute(
+            "DELETE FROM deleted_scopes WHERE scope_key = ?1",
+            params![skey],
+        )?;
+        prune_retained_tx(&tx, &skey, MAX_RETAINED_RECORDS_PER_SCOPE)?;
         tx.commit()?;
-        Ok(changed > 0)
+        Ok(true)
     }
 
     /// Check whether `idempotency_key` has been recorded in `retention_log`.
@@ -264,5 +265,125 @@ impl MnemopiStore {
             |row| row.get(0),
         )?;
         Ok(usize::try_from(count).unwrap_or(0))
+    }
+}
+
+fn episode_id(stored_key: &str) -> String {
+    format!("ep_{stored_key}")
+}
+
+/// Remove the oldest retained messages of a scope, so that `max_records` stay.
+fn prune_retained_tx(
+    tx: &Transaction<'_>,
+    skey: &str,
+    max_records: usize,
+) -> Result<(), MnemopiError> {
+    let expired: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT idempotency_key FROM retention_log
+             WHERE scope_key = ?1
+             ORDER BY retained_at_ms DESC, rowid DESC
+             LIMIT -1 OFFSET ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![skey, i64::try_from(max_records).unwrap_or(i64::MAX)],
+            |row| row.get::<_, String>(0),
+        )?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for key in expired {
+        let id = episode_id(&key);
+        let blob_ref: Option<String> = tx
+            .query_row(
+                "SELECT blob_ref FROM episodic_memory WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(blob_ref) = blob_ref {
+            for statement in [
+                "DELETE FROM fts_episodes WHERE episode_id = ?1",
+                "DELETE FROM reward_ledger WHERE episode_id = ?1",
+                "DELETE FROM episodic_memory WHERE id = ?1",
+            ] {
+                tx.execute(statement, params![id])?;
+            }
+            tx.execute(
+                "DELETE FROM contribution_blobs
+                 WHERE scope_key = ?1 AND blob_ref = ?2
+                   AND NOT EXISTS (
+                       SELECT 1 FROM episodic_memory WHERE scope_key = ?1 AND blob_ref = ?2
+                   )",
+                params![skey, blob_ref],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM retention_log WHERE idempotency_key = ?1",
+            params![key],
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_contracts::{BlobRef, BranchId, ModuleId, RetentionStatus};
+
+    use super::*;
+
+    #[test]
+    fn a_long_message_is_cut_between_characters() {
+        let long = "ü".repeat(MAX_RETAINED_TEXT_BYTES);
+        let cut = excerpt(&long);
+        assert!(cut.len() <= MAX_RETAINED_TEXT_BYTES + " [cut]".len());
+        assert!(cut.ends_with("ü [cut]"));
+        assert_eq!(excerpt("short"), "short");
+    }
+
+    #[test]
+    fn pruning_removes_the_oldest_message_from_every_table() {
+        let store = MnemopiStore::open_in_memory().unwrap();
+        let scope = ExecutionContextScope::UserGlobal;
+        for entry_id in 1..=3_u64 {
+            let payload = format!("message number {entry_id}");
+            let digest = ContentDigest::sha256_of(payload.as_bytes());
+            let record = RetentionRecord {
+                idempotency_key: IdempotencyKey::new(format!("ret:{entry_id}")).unwrap(),
+                exchange_entry_id: entry_id,
+                module_id: ModuleId::new("oms/memory-mnemopi").unwrap(),
+                session_id: SessionId::new(1),
+                branch_id: BranchId::new(1),
+                status: RetentionStatus::RetentionRequested,
+                payload_ref: BlobRef::new(format!("blob:sha256:{}", digest.as_hex())).unwrap(),
+                created_at_unix_ms: entry_id,
+                acknowledged_at_unix_ms: None,
+            };
+            assert!(
+                store
+                    .record_retention_idempotent_with_payload(&record, payload.as_bytes(), &scope)
+                    .unwrap()
+            );
+        }
+        {
+            let mut conn = store.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            prune_retained_tx(&tx, &scope_key(&scope), 2).unwrap();
+            tx.commit().unwrap();
+        }
+        let counts = store.scope_counts(&scope).unwrap();
+        assert_eq!(
+            (
+                counts.retention_log,
+                counts.episodic_memory,
+                counts.contribution_blobs
+            ),
+            (2, 2, 2)
+        );
+        assert_eq!(store.fts_total_count().unwrap(), 2);
+        assert!(
+            !store
+                .is_retained(&IdempotencyKey::new("ret:1").unwrap())
+                .unwrap()
+        );
     }
 }

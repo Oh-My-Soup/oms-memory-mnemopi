@@ -11,7 +11,8 @@
 //!   memory editing (`consolidate`)
 //! - Full [`oms_sdk::MemorySystem`] compliance: emits deterministic [`PromptContribution`]s in
 //!   `TurnLocalRecall` / `SessionStartMemory` (NEVER `SystemInstructions`), idempotent
-//!   `retain_exchange`, and hard `delete_scope` across all tables and FTS5 rows.
+//!   `retain_exchange` that makes exchanges recallable in the scope of their session, and hard
+//!   `delete_scope` across all tables and FTS5 rows.
 
 #![forbid(unsafe_code)]
 
@@ -57,6 +58,11 @@ pub use rewards::{
     wilson_lower_bound, wilson_upper_bound,
 };
 use semver::Version;
+
+use crate::db::EXCHANGE_TIER;
+
+/// Messages of earlier sessions that one prompt gets. Each has at most 2 KiB.
+const MAX_RECALLED_EXCHANGES: usize = 5;
 
 /// Pure-Rust Mnemopi cognitive memory system implementing [`oms_sdk::MemorySystem`].
 #[derive(Clone)]
@@ -315,27 +321,6 @@ impl MnemopiMemorySystem {
         Ok(())
     }
 
-    /// Process an idempotent retention record together with its canonical exchange payload bytes
-    /// (H13 + H14), verifying `record.module_id`, validating `payload_ref` digest integrity, and
-    /// staging real extracted content into `working_memory` without fabricating placeholder prose.
-    pub async fn retain_exchange_with_payload(
-        &self,
-        record: RetentionRecord,
-        payload_bytes: &[u8],
-    ) -> Result<(), SdkError> {
-        self.validate_retention_module(&record)?;
-        let mem = self.clone();
-        let bytes = payload_bytes.to_vec();
-        tokio::task::spawn_blocking(move || {
-            mem.store
-                .record_retention_idempotent_with_payload(&record, Some(&bytes))
-                .map(|_| ())
-                .map_err(SdkError::from)
-        })
-        .await
-        .map_err(|error| SdkError::Internal(format!("mnemopi retain task failed: {error}")))?
-    }
-
     /// Check whether an `idempotency_key` has been retained via [`MemorySystem::retain_exchange`].
     pub fn is_retained(&self, idempotency_key: &IdempotencyKey) -> Result<bool, MnemopiError> {
         self.store.is_retained(idempotency_key)
@@ -366,18 +351,29 @@ impl MnemopiMemorySystem {
 
     fn retrieve_contributions_sync(
         &self,
-        _session_id: SessionId,
+        session_id: SessionId,
         _branch_id: BranchId,
         query: &str,
         scope: &ExecutionContextScope,
     ) -> Result<Vec<PromptContribution>, SdkError> {
         let skey = scope_key(scope);
+        let options = RecallOptions {
+            exclude_session: Some(session_id),
+            ..self.default_recall_options.clone()
+        };
         let hits = self
-            .recall_scope_key(&skey, query, &self.default_recall_options)
+            .recall_scope_key(&skey, query, &options)
             .map_err(SdkError::from)?;
 
         let mut contributions = Vec::with_capacity(hits.len());
+        let mut recalled_exchanges = 0;
         for hit in hits {
+            if hit.episode.tier == EXCHANGE_TIER {
+                if recalled_exchanges == MAX_RECALLED_EXCHANGES {
+                    continue;
+                }
+                recalled_exchanges += 1;
+            }
             // RFC-0001 §4.4 Slot 2 invariant: NEVER emit SystemInstructions or ToolDefs!
             let placement = sanitize_memory_placement(hit.episode.placement);
             debug_assert!(matches!(
@@ -432,12 +428,22 @@ impl MemorySystem for MnemopiMemorySystem {
         .map_err(|error| SdkError::Internal(format!("mnemopi recall task failed: {error}")))?
     }
 
-    async fn retain_exchange(&self, record: RetentionRecord) -> Result<(), SdkError> {
+    /// Store the text of the exchange in `scope`, where [`Self::retrieve_contributions`] finds it
+    /// in later sessions. See [`MnemopiStore::record_retention_idempotent_with_payload`] for what
+    /// is kept.
+    async fn retain_exchange(
+        &self,
+        record: RetentionRecord,
+        payload: &[u8],
+        scope: &ExecutionContextScope,
+    ) -> Result<(), SdkError> {
         self.validate_retention_module(&record)?;
         let mem = self.clone();
+        let payload = payload.to_vec();
+        let scope = scope.clone();
         tokio::task::spawn_blocking(move || {
             mem.store
-                .record_retention_idempotent(&record)
+                .record_retention_idempotent_with_payload(&record, &payload, &scope)
                 .map(|_| ())
                 .map_err(SdkError::from)
         })

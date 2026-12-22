@@ -5,7 +5,7 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use super::error::MnemopiError;
 
@@ -78,6 +78,42 @@ pub(super) fn harden_sqlite_db_files(path: &Path) -> Result<(), MnemopiError> {
     Ok(())
 }
 
+/// Older builds logged which exchanges they were given, but not their text.
+fn add_retained_text_column(conn: &Connection) -> Result<(), MnemopiError> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let has_column: bool = tx.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM pragma_table_info('retention_log') WHERE name = 'retained_text'
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_column {
+        tx.execute(
+            "ALTER TABLE retention_log ADD COLUMN retained_text TEXT",
+            [],
+        )?;
+    }
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx_retention_scope
+             ON retention_log(scope_key, retained_at_ms)",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Write the whole WAL back and empty it, so that deleted content is not left in it.
+pub(super) fn truncate_wal(conn: &Connection) -> Result<(), MnemopiError> {
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| row.get(0))?;
+    if busy != 0 {
+        return Err(MnemopiError::Internal(
+            "the memory was deleted, but another process is reading the database, so old bytes can remain in its write-ahead log; delete the scope again".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn configure_and_init_schema(
     conn: &Connection,
     expect_wal: bool,
@@ -91,6 +127,7 @@ pub(super) fn configure_and_init_schema(
     conn.execute_batch(
         "PRAGMA synchronous = FULL;
          PRAGMA foreign_keys = ON;
+         PRAGMA secure_delete = ON;
          PRAGMA busy_timeout = 5000;
 
          BEGIN IMMEDIATE;
@@ -210,7 +247,8 @@ pub(super) fn configure_and_init_schema(
              module_id          TEXT NOT NULL,
              payload_ref        TEXT NOT NULL,
              record_json        TEXT NOT NULL,
-             retained_at_ms     INTEGER NOT NULL
+             retained_at_ms     INTEGER NOT NULL,
+             retained_text      TEXT
          );
          CREATE INDEX IF NOT EXISTS idx_retention_session
              ON retention_log(session_id, branch_id);
@@ -233,8 +271,16 @@ pub(super) fn configure_and_init_schema(
              deleted_at_ms  INTEGER NOT NULL
          );
 
+         -- Unlike `deleted_scopes`, a row stays when the scope gets new content. It keeps
+         -- exchanges from before the deletion out, which can still be on their way.
+         CREATE TABLE IF NOT EXISTS scope_erasures (
+             scope_key      TEXT PRIMARY KEY,
+             erased_at_ms   INTEGER NOT NULL
+         );
+
          COMMIT;",
     )?;
+    add_retained_text_column(conn)?;
 
     // Idempotent H29 schema migration: ensure `superseded_by` and `supporting_episodes_json`
     // exist on pre-existing DBs, normalize status casing, safely supersede any older duplicate
