@@ -40,29 +40,43 @@ pub fn conservative_reward_score_bp(successes: u64, trials: u64) -> u64 {
 /// Matches the exact formula in `mnemopi/src/core/rewards.ts`:
 /// `(wins + z^2 / 2 - z * sqrt(n * p * (1 - p) + z^2 / 4)) / (n + z^2)`.
 /// Returns `0.0` when `trials == 0`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "counts only lose precision above 2^53 and feed an approximate statistic"
+)]
 pub fn wilson_lower_bound(successes: u64, trials: u64, z: f64) -> f64 {
     if trials == 0 || !z.is_finite() || z < 0.0 {
         return 0.0;
     }
     let wins = successes.min(trials) as f64;
     let count = trials as f64;
-    let p = wins / count;
+    let proportion = wins / count;
     let z2 = z * z;
-    let radius = z * (count * p * (1.0 - p) + z2 / 4.0).max(0.0).sqrt();
+    let radius = z
+        * (count * proportion * (1.0 - proportion) + z2 / 4.0)
+            .max(0.0)
+            .sqrt();
     ((wins + z2 / 2.0 - radius) / (count + z2)).clamp(0.0, 1.0)
 }
 
 /// Compute the Wilson Score Upper Bound for `successes` out of `trials` with z-score `z`.
 /// Returns `1.0` when `trials == 0`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "counts only lose precision above 2^53 and feed an approximate statistic"
+)]
 pub fn wilson_upper_bound(successes: u64, trials: u64, z: f64) -> f64 {
     if trials == 0 || !z.is_finite() || z < 0.0 {
         return 1.0;
     }
     let wins = successes.min(trials) as f64;
     let count = trials as f64;
-    let p = wins / count;
+    let proportion = wins / count;
     let z2 = z * z;
-    let radius = z * (count * p * (1.0 - p) + z2 / 4.0).max(0.0).sqrt();
+    let radius = z
+        * (count * proportion * (1.0 - proportion) + z2 / 4.0)
+            .max(0.0)
+            .sqrt();
     ((wins + z2 / 2.0 + radius) / (count + z2)).clamp(0.0, 1.0)
 }
 
@@ -75,9 +89,9 @@ pub fn reward_rerank_multiplier(successes: u64, trials: u64, z: f64) -> f64 {
     if trials == 0 {
         return 1.0;
     }
-    let s = successes.min(trials);
-    let failures = trials - s;
-    let success_lb = wilson_lower_bound(s, trials, z);
+    let helpful = successes.min(trials);
+    let failures = trials - helpful;
+    let success_lb = wilson_lower_bound(helpful, trials, z);
     let failure_lb = wilson_lower_bound(failures, trials, z);
     (1.0 + 0.75 * success_lb - 0.50 * failure_lb).clamp(0.25, 2.0)
 }
@@ -147,11 +161,14 @@ impl RewardLedger {
             .query_row(
                 "SELECT successes, trials FROM reward_ledger WHERE episode_id = ?1",
                 params![episode_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
         let (prev_successes, prev_trials) = match existing {
-            Some((s, t)) => (i64_to_u64(s, "successes")?, i64_to_u64(t, "trials")?),
+            Some((stored_successes, stored_trials)) => (
+                i64_to_u64(stored_successes, "successes")?,
+                i64_to_u64(stored_trials, "trials")?,
+            ),
             None => (0, 0),
         };
 
@@ -159,12 +176,12 @@ impl RewardLedger {
         let prev_harmful = prev_trials.saturating_sub(prev_helpful);
         let mut counter = RewardCounter::from_counts(prev_helpful, prev_harmful);
         if success {
-            counter.record_helpful().map_err(|e| {
-                MnemopiError::InvalidArgument(format!("reward counter overflow: {e:?}"))
+            counter.record_helpful().map_err(|error| {
+                MnemopiError::InvalidArgument(format!("reward counter overflow: {error:?}"))
             })?;
         } else {
-            counter.record_harmful().map_err(|e| {
-                MnemopiError::InvalidArgument(format!("reward counter overflow: {e:?}"))
+            counter.record_harmful().map_err(|error| {
+                MnemopiError::InvalidArgument(format!("reward counter overflow: {error:?}"))
             })?;
         }
         let new_trials = counter
@@ -207,7 +224,7 @@ impl RewardLedger {
                 "SELECT scope_key, successes, trials, updated_at_ms
                  FROM reward_ledger WHERE episode_id = ?1",
                 params![episode_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
         match row {
@@ -231,13 +248,13 @@ impl RewardLedger {
             "SELECT episode_id, scope_key, successes, trials, updated_at_ms
              FROM reward_ledger WHERE scope_key = ?1",
         )?;
-        let rows = stmt.query_map(params![scope_key], |r| {
+        let rows = stmt.query_map(params![scope_key], |row| {
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
             ))
         })?;
         let mut map = BTreeMap::new();

@@ -78,6 +78,10 @@ impl std::fmt::Debug for MnemopiMemorySystem {
 
 impl MnemopiMemorySystem {
     /// Deterministic default [`ModuleIdentity`] matching `oms-module.toml`.
+    #[expect(
+        clippy::expect_used,
+        reason = "every identifier is a fixed valid literal, so construction cannot fail"
+    )]
     pub fn default_module_identity() -> ModuleIdentity {
         ModuleIdentity {
             store_trust_root_id: StoreTrustRootId::new("local-builtin")
@@ -329,7 +333,7 @@ impl MnemopiMemorySystem {
                 .map_err(SdkError::from)
         })
         .await
-        .map_err(|e| SdkError::Internal(format!("mnemopi retain task failed: {e}")))?
+        .map_err(|error| SdkError::Internal(format!("mnemopi retain task failed: {error}")))?
     }
 
     /// Check whether an `idempotency_key` has been retained via [`MemorySystem::retain_exchange`].
@@ -380,6 +384,10 @@ impl MnemopiMemorySystem {
                 placement,
                 PromptRegion::TurnLocalRecall | PromptRegion::SessionStartMemory
             ));
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "score is checked finite and float-to-int `as` saturates at the i32 range"
+            )]
             let priority = if hit.score.is_finite() {
                 (hit.score * 10_000.0).round() as i32
             } else {
@@ -421,7 +429,7 @@ impl MemorySystem for MnemopiMemorySystem {
             mem.retrieve_contributions_sync(session_id, branch_id, &query, &scope)
         })
         .await
-        .map_err(|e| SdkError::Internal(format!("mnemopi recall task failed: {e}")))?
+        .map_err(|error| SdkError::Internal(format!("mnemopi recall task failed: {error}")))?
     }
 
     async fn retain_exchange(&self, record: RetentionRecord) -> Result<(), SdkError> {
@@ -434,7 +442,7 @@ impl MemorySystem for MnemopiMemorySystem {
                 .map_err(SdkError::from)
         })
         .await
-        .map_err(|e| SdkError::Internal(format!("mnemopi retain task failed: {e}")))?
+        .map_err(|error| SdkError::Internal(format!("mnemopi retain task failed: {error}")))?
     }
 
     async fn delete_scope(&self, scope: &ExecutionContextScope) -> Result<(), SdkError> {
@@ -444,6 +452,6 @@ impl MemorySystem for MnemopiMemorySystem {
             mem.store.delete_scope_hard(&scope).map_err(SdkError::from)
         })
         .await
-        .map_err(|e| SdkError::Internal(format!("mnemopi delete_scope task failed: {e}")))?
+        .map_err(|error| SdkError::Internal(format!("mnemopi delete_scope task failed: {error}")))?
     }
 }

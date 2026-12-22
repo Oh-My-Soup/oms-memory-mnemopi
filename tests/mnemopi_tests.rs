@@ -1,5 +1,7 @@
 //! Comprehensive verification suite for `oms-memory-mnemopi` (RFC-0001 v5 §4.4 Slot 2, §7 Phase 2).
 
+#![allow(clippy::let_underscore_must_use, reason = "test code")]
+
 use oms_contracts::{
     BlobRef, BranchId, CanonicalMessage, ContentBlock, ContentDigest, ExecutionContextScope,
     IdempotencyKey, MessageRole, ModuleId, ModuleManifest, PromptRegion, RetentionRecord,
@@ -133,7 +135,7 @@ fn test_1_polyphonic_recall_five_voices_and_mmr() {
         .recall(&scope, "Alice Rust compiler optimization", &opts)
         .expect("polyphonic recall");
 
-    let ids: Vec<&str> = hits.iter().map(|h| h.episode.id.as_str()).collect();
+    let ids: Vec<&str> = hits.iter().map(|hit| hit.episode.id.as_str()).collect();
 
     // Near-duplicate `ep_near_dup` must be deduplicated cleanly!
     assert!(
@@ -143,7 +145,10 @@ fn test_1_polyphonic_recall_five_voices_and_mmr() {
     assert_eq!(ids[0], "ep_fts_fact", "multi-voice hit should rank #1");
 
     // Verify all 5 voices actively contributed across returned hits!
-    let hit_fts = hits.iter().find(|h| h.episode.id == "ep_fts_fact").unwrap();
+    let hit_fts = hits
+        .iter()
+        .find(|hit| hit.episode.id == "ep_fts_fact")
+        .unwrap();
     assert!(hit_fts.voice_scores.contains_key(&PolyphonicVoice::Fts));
     assert!(hit_fts.voice_scores.contains_key(&PolyphonicVoice::Fact));
     assert!(hit_fts.voice_scores.contains_key(&PolyphonicVoice::Vector));
@@ -155,7 +160,7 @@ fn test_1_polyphonic_recall_five_voices_and_mmr() {
 
     let hit_vec = hits
         .iter()
-        .find(|h| h.episode.id == "ep_vector_only")
+        .find(|hit| hit.episode.id == "ep_vector_only")
         .unwrap();
     assert!(hit_vec.voice_scores.contains_key(&PolyphonicVoice::Vector));
     assert!(!hit_vec.voice_scores.contains_key(&PolyphonicVoice::Fts));
@@ -163,7 +168,7 @@ fn test_1_polyphonic_recall_five_voices_and_mmr() {
     // Verify 2-hop triple traversal `Alice -> Bob -> HyperionKernel` surfaced `ep_hop2` via Graph voice!
     let hit_hop2 = hits
         .iter()
-        .find(|h| h.episode.id == "ep_hop2")
+        .find(|hit| hit.episode.id == "ep_hop2")
         .expect("2-hop triple episode ep_hop2 must be recalled via Graph voice");
     assert!(
         hit_hop2.voice_scores.contains_key(&PolyphonicVoice::Graph),
@@ -172,8 +177,14 @@ fn test_1_polyphonic_recall_five_voices_and_mmr() {
     assert!(!hit_hop2.voice_scores.contains_key(&PolyphonicVoice::Fts));
 
     // Verify temporal decay ranks recent strictly above stale!
-    let hit_recent = hits.iter().find(|h| h.episode.id == "ep_recent").unwrap();
-    let hit_stale = hits.iter().find(|h| h.episode.id == "ep_stale").unwrap();
+    let hit_recent = hits
+        .iter()
+        .find(|hit| hit.episode.id == "ep_recent")
+        .unwrap();
+    let hit_stale = hits
+        .iter()
+        .find(|hit| hit.episode.id == "ep_stale")
+        .unwrap();
     assert!(
         hit_recent.voice_scores[&PolyphonicVoice::Temporal]
             > hit_stale.voice_scores[&PolyphonicVoice::Temporal],
@@ -275,7 +286,7 @@ fn test_2_belief_ledger_contradiction_and_recall_suppression() {
         .expect("observe belief 1");
     assert_eq!(obs1.belief.status, BeliefStatus::Active);
     assert_eq!(obs1.surprise_score, 0.0);
-    assert!(obs1.contradicted_belief_ids.is_empty());
+    assert_eq!(obs1.contradicted_belief_ids, [] as [String; 0]);
 
     // 2. Contradicting belief -> PostgreSQL (marks ep_old's belief Contradicted!)
     let obs2 = mem
@@ -307,13 +318,13 @@ fn test_2_belief_ledger_contradiction_and_recall_suppression() {
             },
         )
         .expect("recall after contradiction");
-    let hit_ids: Vec<&str> = hits.iter().map(|h| h.episode.id.as_str()).collect();
+    let hit_ids: Vec<&str> = hits.iter().map(|hit| hit.episode.id.as_str()).collect();
     assert!(
         !hit_ids.contains(&ep_old.id.as_str()),
         "contradicted episode ep_old must be suppressed in recall; got {hit_ids:?}"
     );
     assert!(hit_ids.contains(&ep_new.id.as_str()));
-    let new_hit = hits.iter().find(|h| h.episode.id == ep_new.id).unwrap();
+    let new_hit = hits.iter().find(|hit| hit.episode.id == ep_new.id).unwrap();
     assert_eq!(new_hit.belief_status, EpisodeBeliefStatus::Active);
 
     // 3. Explicit user correction -> CockroachDB supersedes PostgreSQL!
@@ -342,7 +353,10 @@ fn test_2_belief_ledger_contradiction_and_recall_suppression() {
             },
         )
         .expect("recall after correction");
-    let hit_ids_after: Vec<&str> = hits_after.iter().map(|h| h.episode.id.as_str()).collect();
+    let hit_ids_after: Vec<&str> = hits_after
+        .iter()
+        .map(|hit| hit.episode.id.as_str())
+        .collect();
     assert!(!hit_ids_after.contains(&ep_old.id.as_str()));
     assert!(
         !hit_ids_after.contains(&ep_new.id.as_str()),
@@ -354,17 +368,17 @@ fn test_2_belief_ledger_contradiction_and_recall_suppression() {
     let all_beliefs = mem.list_beliefs(&skey).expect("list beliefs");
     let st_old = all_beliefs
         .iter()
-        .find(|b| b.belief_id == obs1.belief.belief_id)
+        .find(|belief| belief.belief_id == obs1.belief.belief_id)
         .unwrap()
         .status;
     let st_new = all_beliefs
         .iter()
-        .find(|b| b.belief_id == obs2.belief.belief_id)
+        .find(|belief| belief.belief_id == obs2.belief.belief_id)
         .unwrap()
         .status;
     let st_corr = all_beliefs
         .iter()
-        .find(|b| b.belief_id == obs3.belief.belief_id)
+        .find(|belief| belief.belief_id == obs3.belief.belief_id)
         .unwrap()
         .status;
     assert_eq!(st_old, BeliefStatus::Contradicted);
@@ -503,20 +517,26 @@ fn test_4_consolidation_reflection_and_memory_edit() {
 
     // Second consolidate call is a no-op (working items already marked consolidated).
     let report2 = mem.consolidate(&scope).expect("second consolidate");
-    assert!(report2.promoted_episode_ids.is_empty());
+    assert_eq!(report2.promoted_episode_ids, [] as [String; 0]);
 
     // Structured reflection synthesizes recalled episodes + active beliefs + triples.
     let reflection = mem
         .reflect(&scope, "Gateway deploy_target", &RecallOptions::default())
         .expect("reflect");
-    assert!(!reflection.episodes.is_empty());
-    assert!(!reflection.active_beliefs.is_empty());
+    assert_ne!(
+        reflection.episodes,
+        [] as [oms_memory_mnemopi::RecallHit; 0]
+    );
+    assert_ne!(
+        reflection.active_beliefs,
+        [] as [oms_memory_mnemopi::BeliefRecord; 0]
+    );
     assert!(reflection.summary_text.contains("eu-west-1"));
     assert!(
         !reflection
             .episodes
             .iter()
-            .any(|h| h.episode.id == report.promoted_episode_ids[1]),
+            .any(|hit| hit.episode.id == report.promoted_episode_ids[1]),
         "superseded us-east-1 episode must not surface in reflection"
     );
 
@@ -554,7 +574,11 @@ fn test_4_consolidation_reflection_and_memory_edit() {
     let after_forget = mem
         .recall(&scope, "Valkey Sentinel", &RecallOptions::default())
         .expect("recall after forget");
-    assert!(!after_forget.iter().any(|h| h.episode.id == ep_gateway_id));
+    assert!(
+        !after_forget
+            .iter()
+            .any(|hit| hit.episode.id == ep_gateway_id)
+    );
 
     // 3. memory_edit::Invalidate marks episode invalidated + removes FTS + supersedes beliefs
     let ep_eu_id = report.promoted_episode_ids[2].clone();
@@ -571,7 +595,7 @@ fn test_4_consolidation_reflection_and_memory_edit() {
         inv_ep
             .metadata
             .get("invalidation_reason")
-            .and_then(|v| v.as_str()),
+            .and_then(|value| value.as_str()),
         Some("region decommissioned")
     );
 
@@ -669,9 +693,9 @@ async fn test_5_oms_sdk_memory_system_compliance_and_hard_delete() {
     mem.record_reward(&skey_a, &ep_a.id, true, None)
         .expect("reward a");
 
-    let mut ep_b_in = NewEpisodeInput::new(&skey_b, "Scope B isolated memory on FTS5");
-    ep_b_in.placement = PromptRegion::SessionStartMemory;
-    let ep_b = mem.insert_episode(ep_b_in).expect("insert ep_b");
+    let mut sibling_input = NewEpisodeInput::new(&skey_b, "Scope B isolated memory on FTS5");
+    sibling_input.placement = PromptRegion::SessionStartMemory;
+    let ep_b = mem.insert_episode(sibling_input).expect("insert ep_b");
     mem.insert_fact(&skey_b, &ep_b.id, "ScopeB", "uses", "WAL", 0.9)
         .expect("fact b");
 
@@ -727,14 +751,17 @@ async fn test_5_oms_sdk_memory_system_compliance_and_hard_delete() {
         .retrieve_contributions(session_a, branch_a, "FTS5 architecture", &scope_a)
         .await
         .expect("retrieve deleted scope_a");
-    assert!(contribs_a_after.is_empty());
+    assert_eq!(
+        contribs_a_after,
+        [] as [oms_contracts::PromptContribution; 0]
+    );
 
     // Scope B remains completely intact!
-    let contribs_b_after = mem
+    let intact_contribs = mem
         .retrieve_contributions(SessionId::new(202), BranchId::new(1), "FTS5", &scope_b)
         .await
         .expect("retrieve intact scope_b");
-    assert_eq!(contribs_b_after.len(), 1);
+    assert_eq!(intact_contribs.len(), 1);
 
     // Clean up temporary directory.
     drop(mem);
@@ -870,7 +897,7 @@ fn m8_non_finite_floats_are_sanitized_before_sqlite_and_recall() {
             },
         )
         .expect("recall must tolerate non-finite options cleanly");
-    assert!(!hits.is_empty());
+    assert_ne!(hits, [] as [oms_memory_mnemopi::RecallHit; 0]);
     for hit in hits {
         assert!(hit.score.is_finite(), "hit score must be finite: {hit:?}");
         assert!(hit.rrf_score.is_finite());
@@ -878,6 +905,10 @@ fn m8_non_finite_floats_are_sanitized_before_sqlite_and_recall() {
 }
 
 #[test]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "scaled RRF scores are small integers that f64 represents exactly"
+)]
 fn h29_h30_single_active_belief_invariant_migration_and_kernel_wiring() {
     let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
     let scope = test_scope("h29-single-active-belief");
@@ -930,15 +961,15 @@ fn h29_h30_single_active_belief_invariant_migration_and_kernel_wiring() {
         obs2.belief.confidence,
         obs1.belief.confidence
     );
-    assert!(obs2.contradicted_belief_ids.is_empty());
-    assert!(obs2.superseded_belief_ids.is_empty());
+    assert_eq!(obs2.contradicted_belief_ids, [] as [String; 0]);
+    assert_eq!(obs2.superseded_belief_ids, [] as [String; 0]);
     assert_eq!(obs2.belief.status, BeliefStatus::Active);
 
     // Strictly ONE Active row in SQLite for (scope_key, claim_key)!
     let all_after_confirm = mem.list_beliefs(&skey).expect("list beliefs");
     let active_after_confirm: Vec<_> = all_after_confirm
         .iter()
-        .filter(|b| b.status == BeliefStatus::Active)
+        .filter(|belief| belief.status == BeliefStatus::Active)
         .collect();
     assert_eq!(
         active_after_confirm.len(),
@@ -986,13 +1017,13 @@ fn h29_h30_single_active_belief_invariant_migration_and_kernel_wiring() {
     let beliefs_final = mem.list_beliefs(&skey).expect("list final beliefs");
     let active_final: Vec<_> = beliefs_final
         .iter()
-        .filter(|b| b.status == BeliefStatus::Active)
+        .filter(|belief| belief.status == BeliefStatus::Active)
         .collect();
     assert_eq!(active_final.len(), 1);
     assert_eq!(active_final[0].belief_id, obs3.belief.belief_id);
     let contradicted_row = beliefs_final
         .iter()
-        .find(|b| b.belief_id == obs2.belief.belief_id)
+        .find(|belief| belief.belief_id == obs2.belief.belief_id)
         .unwrap();
     assert_eq!(contradicted_row.status, BeliefStatus::Contradicted);
     assert_eq!(
@@ -1014,7 +1045,7 @@ fn h29_h30_single_active_belief_invariant_migration_and_kernel_wiring() {
         .expect("recall after contradiction of confirmed belief");
     let post_contra_ids: Vec<&str> = post_contra_hits
         .iter()
-        .map(|h| h.episode.id.as_str())
+        .map(|hit| hit.episode.id.as_str())
         .collect();
     assert!(!post_contra_ids.contains(&ep1.id.as_str()));
     assert!(!post_contra_ids.contains(&ep2.id.as_str()));
@@ -1059,12 +1090,15 @@ fn h29_h30_single_active_belief_invariant_migration_and_kernel_wiring() {
     assert_eq!(mig_beliefs.len(), 3);
     let mig_active: Vec<_> = mig_beliefs
         .iter()
-        .filter(|b| b.status == BeliefStatus::Active)
+        .filter(|belief| belief.status == BeliefStatus::Active)
         .collect();
     assert_eq!(mig_active.len(), 1);
     assert_eq!(mig_active[0].belief_id, "bel_newest");
     for old_id in ["bel_old_1", "bel_old_2"] {
-        let row = mig_beliefs.iter().find(|b| b.belief_id == old_id).unwrap();
+        let row = mig_beliefs
+            .iter()
+            .find(|belief| belief.belief_id == old_id)
+            .unwrap();
         assert_eq!(row.status, BeliefStatus::Superseded);
         assert_eq!(row.superseded_by.as_deref(), Some("bel_newest"));
     }

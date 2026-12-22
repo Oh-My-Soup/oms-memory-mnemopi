@@ -137,24 +137,26 @@ pub fn extract_relations_from_text(content: &str) -> Vec<ExtractedRelation> {
             continue;
         }
         let mut is_correction = false;
-        // Use ASCII-only lowercasing so UTF-8 byte offsets stay strictly identical to `sentence`
-        // (Unicode `to_lowercase()` expands chars like `İ` from 2 bytes to 3 bytes).
-        let lower_prefix = sentence.to_ascii_lowercase();
         for prefix in ["correction:", "actually:", "update:", "fix:"] {
-            if lower_prefix.starts_with(prefix) {
+            if let Some((_, rest)) = sentence
+                .split_at_checked(prefix.len())
+                .filter(|(head, _)| head.eq_ignore_ascii_case(prefix))
+            {
                 is_correction = true;
-                sentence = sentence[prefix.len()..].trim();
+                sentence = rest.trim();
                 break;
             }
         }
+        // Use ASCII-only lowercasing so UTF-8 byte offsets stay strictly identical to `sentence`
+        // (Unicode `to_lowercase()` expands chars like `İ` from 2 bytes to 3 bytes).
         let lower = sentence.to_ascii_lowercase();
         for &(needle, canonical_pred) in PREDICATES {
-            if let Some(pos) = lower.find(needle) {
-                let subj = sentence[..pos].trim().trim_matches('"').trim_matches('\'');
-                let obj = sentence[pos + needle.len()..]
-                    .trim()
-                    .trim_matches('"')
-                    .trim_matches('\'');
+            if let Some((before, after)) = lower
+                .find(needle)
+                .and_then(|pos| Some((sentence.get(..pos)?, sentence.get(pos + needle.len()..)?)))
+            {
+                let subj = before.trim().trim_matches('"').trim_matches('\'');
+                let obj = after.trim().trim_matches('"').trim_matches('\'');
                 if !subj.is_empty()
                     && !obj.is_empty()
                     && subj.split_whitespace().count() <= 5
@@ -196,7 +198,7 @@ pub fn retain_working(
     let placement = sanitize_memory_placement(input.placement);
 
     let embedding = match input.embedding {
-        Some(v) => normalize_vector(&v)
+        Some(vector) => normalize_vector(&vector)
             .unwrap_or_else(|| hash_ngram_embed(&input.content, DEFAULT_EMBEDDING_DIM)),
         None => hash_ngram_embed(&input.content, DEFAULT_EMBEDDING_DIM),
     };
@@ -251,18 +253,18 @@ pub fn consolidate(
              WHERE scope_key = ?1 AND consolidated = 0
              ORDER BY created_at_ms ASC, id ASC",
         )?;
-        let rows = stmt.query_map(params![scope_key], |r| {
-            let placement_str: String = r.get(7)?;
-            let meta_str: String = r.get(8)?;
-            let emb_blob: Vec<u8> = r.get(9)?;
+        let rows = stmt.query_map(params![scope_key], |row| {
+            let placement_str: String = row.get(7)?;
+            let meta_str: String = row.get(8)?;
+            let emb_blob: Vec<u8> = row.get(9)?;
             Ok(WorkingMemoryItem {
-                id: r.get(0)?,
-                scope_key: r.get(1)?,
-                session_id: r.get(2)?,
-                content: r.get(3)?,
-                importance: r.get(4)?,
-                created_at_ms: u64::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
-                consolidated: r.get::<_, i64>(6)? != 0,
+                id: row.get(0)?,
+                scope_key: row.get(1)?,
+                session_id: row.get(2)?,
+                content: row.get(3)?,
+                importance: row.get(4)?,
+                created_at_ms: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
+                consolidated: row.get::<_, i64>(6)? != 0,
                 placement: region_from_db(&placement_str),
                 metadata: serde_json::from_str(&meta_str).unwrap_or_else(|_| serde_json::json!({})),
                 embedding: decode_f32_blob(&emb_blob),
@@ -382,7 +384,7 @@ pub fn edit_memory(
                 MnemopiError::NotFound(format!("episode `{episode_id}` not found"))
             })?;
             let emb = match new_embedding {
-                Some(v) => normalize_vector(&v)
+                Some(vector) => normalize_vector(&vector)
                     .unwrap_or_else(|| hash_ngram_embed(&new_content, DEFAULT_EMBEDDING_DIM)),
                 None => hash_ngram_embed(&new_content, DEFAULT_EMBEDDING_DIM),
             };
@@ -521,23 +523,23 @@ pub fn reflect(
     let active_beliefs = BeliefLedger::list_active_beliefs(conn, scope_key)?;
 
     let ep_ids: std::collections::BTreeSet<&str> =
-        episodes.iter().map(|h| h.episode.id.as_str()).collect();
+        episodes.iter().map(|hit| hit.episode.id.as_str()).collect();
     let mut triples = Vec::new();
     {
         let mut stmt = conn.prepare(
             "SELECT id, scope_key, episode_id, subject, predicate, object, weight, created_at_ms
              FROM triples WHERE scope_key = ?1 ORDER BY id ASC",
         )?;
-        let rows = stmt.query_map(params![scope_key], |r| {
+        let rows = stmt.query_map(params![scope_key], |row| {
             Ok(TripleRecord {
-                id: r.get(0)?,
-                scope_key: r.get(1)?,
-                episode_id: r.get(2)?,
-                subject: r.get(3)?,
-                predicate: r.get(4)?,
-                object: r.get(5)?,
-                weight: r.get(6)?,
-                created_at_ms: u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
+                id: row.get(0)?,
+                scope_key: row.get(1)?,
+                episode_id: row.get(2)?,
+                subject: row.get(3)?,
+                predicate: row.get(4)?,
+                object: row.get(5)?,
+                weight: row.get(6)?,
+                created_at_ms: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
             })
         })?;
         for row in rows {

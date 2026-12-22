@@ -44,7 +44,7 @@ impl From<MnemopiError> for SdkError {
         match err {
             MnemopiError::InvalidArgument(msg) => Self::InvalidArgument(msg),
             MnemopiError::NotFound(msg) => Self::NotFound(msg),
-            MnemopiError::Contract(e) => Self::Contract(e),
+            MnemopiError::Contract(contract) => Self::Contract(contract),
             other => Self::Internal(other.to_string()),
         }
     }
@@ -195,8 +195,9 @@ pub const fn sanitize_memory_placement(region: PromptRegion) -> PromptRegion {
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// Canonicalize a text label by trimming, collapsing internal whitespace, and lowercasing.
@@ -241,22 +242,27 @@ pub fn hash_ngram_embed(text: &str, dim: usize) -> Vec<f32> {
         return vec;
     }
 
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "both indices are reduced modulo dim, the length of the projected vector"
+    )]
     let project = |vec: &mut [f32], prefix: &[u8], feature: &str, weight: f32| {
         let mut hasher = Sha256::new();
         hasher.update(prefix);
         hasher.update(feature.as_bytes());
-        let digest = hasher.finalize();
+        let [d0, d1, d2, d3, first_sign, d5, d6, d7, d8, second_sign, ..] =
+            <[u8; 32]>::from(hasher.finalize());
         // Two independent signed projections reduce hash collisions cleanly.
-        let idx1 = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) as usize % dim;
-        let sign1 = if (digest[4] & 1) == 0 {
+        let idx1 = u32::from_le_bytes([d0, d1, d2, d3]) as usize % dim;
+        let sign1 = if (first_sign & 1) == 0 {
             1.0_f32
         } else {
             -1.0_f32
         };
         vec[idx1] += sign1 * weight;
 
-        let idx2 = u32::from_le_bytes([digest[5], digest[6], digest[7], digest[8]]) as usize % dim;
-        let sign2 = if (digest[9] & 1) == 0 {
+        let idx2 = u32::from_le_bytes([d5, d6, d7, d8]) as usize % dim;
+        let sign2 = if (second_sign & 1) == 0 {
             1.0_f32
         } else {
             -1.0_f32
@@ -266,8 +272,8 @@ pub fn hash_ngram_embed(text: &str, dim: usize) -> Vec<f32> {
 
     for (i, tok) in tokens.iter().enumerate() {
         project(&mut vec, b"w1:", tok, 2.0);
-        if i + 1 < tokens.len() {
-            let bigram = format!("{tok} {}", tokens[i + 1]);
+        if let Some(next) = tokens.get(i + 1) {
+            let bigram = format!("{tok} {next}");
             project(&mut vec, b"w2:", &bigram, 1.5);
         }
         let chars: Vec<char> = tok.chars().collect();
@@ -283,16 +289,20 @@ pub fn hash_ngram_embed(text: &str, dim: usize) -> Vec<f32> {
 }
 
 /// L2-normalize an `f32` embedding vector. Returns `None` if empty, non-finite, or zero norm.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "normalized components lie in [-1, 1]; rounding to f32 is intended"
+)]
 pub fn normalize_vector(input: &[f32]) -> Option<Vec<f32>> {
     if input.is_empty() {
         return None;
     }
     let mut norm_sq = 0.0_f64;
-    for &v in input {
-        if !v.is_finite() {
+    for &value in input {
+        if !value.is_finite() {
             return None;
         }
-        let vf = f64::from(v);
+        let vf = f64::from(value);
         norm_sq += vf * vf;
     }
     if norm_sq <= 0.0 {
@@ -302,20 +312,20 @@ pub fn normalize_vector(input: &[f32]) -> Option<Vec<f32>> {
     Some(
         input
             .iter()
-            .map(|&v| (f64::from(v) / norm) as f32)
+            .map(|&value| (f64::from(value) / norm) as f32)
             .collect(),
     )
 }
 
 /// Compute cosine similarity between two `f32` vectors.
-pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f64> {
-    if a.is_empty() || a.len() != b.len() {
+pub fn cosine_similarity(lhs: &[f32], rhs: &[f32]) -> Option<f64> {
+    if lhs.is_empty() || lhs.len() != rhs.len() {
         return None;
     }
     let mut dot = 0.0_f64;
     let mut norm_a = 0.0_f64;
     let mut norm_b = 0.0_f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
+    for (&x, &y) in lhs.iter().zip(rhs.iter()) {
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
@@ -334,8 +344,8 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f64> {
 /// Serialize an `f32` slice into little-endian bytes for SQLite BLOB storage.
 pub fn encode_f32_blob(vec: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vec.len() * 4);
-    for &v in vec {
-        out.extend_from_slice(&v.to_le_bytes());
+    for &value in vec {
+        out.extend_from_slice(&value.to_le_bytes());
     }
     out
 }
@@ -343,7 +353,9 @@ pub fn encode_f32_blob(vec: &[f32]) -> Vec<u8> {
 /// Deserialize a little-endian `f32` BLOB back into `Vec<f32>`.
 pub fn decode_f32_blob(bytes: &[u8]) -> Vec<f32> {
     bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
         .collect()
 }
@@ -352,21 +364,27 @@ pub fn decode_f32_blob(bytes: &[u8]) -> Vec<f32> {
 pub fn encode_binary_sign_vector(vec: &[f32]) -> Vec<u8> {
     let byte_len = vec.len().div_ceil(8);
     let mut packed = vec![0_u8; byte_len];
-    for (idx, &v) in vec.iter().enumerate() {
-        if v >= 0.0 {
-            packed[idx / 8] |= 1_u8 << (idx % 8);
+    for (byte, chunk) in packed.iter_mut().zip(vec.chunks(8)) {
+        for (bit, &value) in chunk.iter().enumerate() {
+            if value >= 0.0 {
+                *byte |= 1_u8 << bit;
+            }
         }
     }
     packed
 }
 
 /// Normalized Hamming similarity in `[0.0, 1.0]` between two packed binary sign vectors.
-pub fn binary_hamming_similarity(a: &[u8], b: &[u8], bits: usize) -> Option<f64> {
-    if bits == 0 || a.len() != b.len() {
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "embedding bit counts stay far below 2^53"
+)]
+pub fn binary_hamming_similarity(lhs: &[u8], rhs: &[u8], bits: usize) -> Option<f64> {
+    if bits == 0 || lhs.len() != rhs.len() {
         return None;
     }
     let mut diff_bits: u32 = 0;
-    for (&x, &y) in a.iter().zip(b.iter()) {
+    for (&x, &y) in lhs.iter().zip(rhs.iter()) {
         diff_bits += (x ^ y).count_ones();
     }
     let capped = (diff_bits as usize).min(bits);
@@ -401,10 +419,10 @@ pub(crate) fn i64_to_u64(value: i64, field: &str) -> Result<u64, MnemopiError> {
 /// never receive a `NULL`-coerced float and recall arithmetic never poisons rankings.
 #[inline]
 pub(crate) fn sanitize_finite_f64(value: f64, default: f64, min: f64, max: f64) -> f64 {
-    if !value.is_finite() {
-        default
-    } else {
+    if value.is_finite() {
         value.clamp(min, max)
+    } else {
+        default
     }
 }
 
@@ -456,13 +474,13 @@ pub fn extract_retention_payload_text(bytes: &[u8]) -> Option<(String, Option<St
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
         if let Some(obj) = val.as_object() {
             for key in ["content", "text", "summary"] {
-                if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
-                    let s_trimmed = s.trim();
+                if let Some(text) = obj.get(key).and_then(|field| field.as_str()) {
+                    let s_trimmed = text.trim();
                     if !s_trimmed.is_empty() {
                         let role = obj
                             .get("role")
-                            .and_then(|v| v.as_str())
-                            .map(|r| r.to_owned());
+                            .and_then(|field| field.as_str())
+                            .map(ToOwned::to_owned);
                         return Some((s_trimmed.to_owned(), role));
                     }
                 }
@@ -618,16 +636,16 @@ impl MnemopiStore {
             "SELECT id, scope_key, episode_id, subject, predicate, object, confidence, created_at_ms
              FROM facts WHERE scope_key = ?1 ORDER BY id ASC",
         )?;
-        let rows = stmt.query_map(params![scope_key], |r| {
+        let rows = stmt.query_map(params![scope_key], |row| {
             Ok(FactRecord {
-                id: r.get(0)?,
-                scope_key: r.get(1)?,
-                episode_id: r.get(2)?,
-                subject: r.get(3)?,
-                predicate: r.get(4)?,
-                object: r.get(5)?,
-                confidence: r.get(6)?,
-                created_at_ms: u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
+                id: row.get(0)?,
+                scope_key: row.get(1)?,
+                episode_id: row.get(2)?,
+                subject: row.get(3)?,
+                predicate: row.get(4)?,
+                object: row.get(5)?,
+                confidence: row.get(6)?,
+                created_at_ms: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
             })
         })?;
         let mut out = Vec::new();
@@ -644,16 +662,16 @@ impl MnemopiStore {
             "SELECT id, scope_key, episode_id, subject, predicate, object, weight, created_at_ms
              FROM triples WHERE scope_key = ?1 ORDER BY id ASC",
         )?;
-        let rows = stmt.query_map(params![scope_key], |r| {
+        let rows = stmt.query_map(params![scope_key], |row| {
             Ok(TripleRecord {
-                id: r.get(0)?,
-                scope_key: r.get(1)?,
-                episode_id: r.get(2)?,
-                subject: r.get(3)?,
-                predicate: r.get(4)?,
-                object: r.get(5)?,
-                weight: r.get(6)?,
-                created_at_ms: u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
+                id: row.get(0)?,
+                scope_key: row.get(1)?,
+                episode_id: row.get(2)?,
+                subject: row.get(3)?,
+                predicate: row.get(4)?,
+                object: row.get(5)?,
+                weight: row.get(6)?,
+                created_at_ms: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
             })
         })?;
         let mut out = Vec::new();
@@ -670,7 +688,7 @@ impl MnemopiStore {
             .query_row(
                 "SELECT sha256_hex, bytes FROM contribution_blobs WHERE blob_ref = ?1 LIMIT 1",
                 params![blob_ref.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
         let (stored_hex, bytes) = row.ok_or_else(|| {
@@ -709,7 +727,7 @@ impl MnemopiStore {
                  FROM contribution_blobs
                  WHERE scope_key = ?1 AND blob_ref = ?2",
                 params![scope_key, blob_ref.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
         let (stored_hex, bytes) = row.ok_or_else(|| {
@@ -807,7 +825,7 @@ impl MnemopiStore {
                      FROM contribution_blobs
                      WHERE scope_key = ?1 AND blob_ref = ?2",
                     params![skey, record.payload_ref.as_str()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
             match row {
@@ -850,8 +868,8 @@ impl MnemopiStore {
                     serde_json::Value::String(record.payload_ref.as_str().to_owned()),
                 );
                 meta.insert("has_payload".to_owned(), serde_json::Value::Bool(true));
-                if let Some(r) = role {
-                    meta.insert("role".to_owned(), serde_json::Value::String(r));
+                if let Some(speaker) = role {
+                    meta.insert("role".to_owned(), serde_json::Value::String(speaker));
                 }
                 tx.execute(
                     "INSERT OR IGNORE INTO working_memory
@@ -891,7 +909,7 @@ impl MnemopiStore {
             .query_row(
                 "SELECT 1 FROM retention_log WHERE idempotency_key = ?1",
                 params![idempotency_key.as_str()],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()?;
         Ok(found.is_some())
@@ -904,7 +922,7 @@ impl MnemopiStore {
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM retention_log WHERE session_id = ?1",
             params![sid_i64],
-            |r| r.get(0),
+            |row| row.get(0),
         )?;
         Ok(usize::try_from(count).unwrap_or(0))
     }
@@ -986,7 +1004,7 @@ impl MnemopiStore {
             .query_row(
                 "SELECT 1 FROM deleted_scopes WHERE scope_key = ?1",
                 params![skey],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()?;
         Ok(found.is_some())
@@ -1001,15 +1019,15 @@ impl MnemopiStore {
         let conn = self.lock()?;
         let count_where = |table: &str| -> Result<usize, MnemopiError> {
             let sql = format!("SELECT COUNT(*) FROM {table} WHERE scope_key = ?1");
-            let c: i64 = conn.query_row(&sql, params![skey], |r| r.get(0))?;
-            Ok(usize::try_from(c).unwrap_or(0))
+            let count: i64 = conn.query_row(&sql, params![skey], |row| row.get(0))?;
+            Ok(usize::try_from(count).unwrap_or(0))
         };
         let fts_count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM fts_episodes f
              JOIN episodic_memory e ON e.id = f.episode_id
              WHERE e.scope_key = ?1",
             params![skey],
-            |r| r.get(0),
+            |row| row.get(0),
         )?;
 
         Ok(ScopeTableCounts {
@@ -1028,8 +1046,9 @@ impl MnemopiStore {
     /// Total number of rows currently indexed in `fts_episodes` across all scopes.
     pub fn fts_total_count(&self) -> Result<usize, MnemopiError> {
         let conn = self.lock()?;
-        let c: i64 = conn.query_row("SELECT COUNT(*) FROM fts_episodes", [], |r| r.get(0))?;
-        Ok(usize::try_from(c).unwrap_or(0))
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM fts_episodes", [], |row| row.get(0))?;
+        Ok(usize::try_from(count).unwrap_or(0))
     }
 }
 
@@ -1056,7 +1075,7 @@ pub(crate) fn insert_episode_conn(
     let importance = sanitize_finite_f64(input.importance, 0.5, 0.0, 1.0);
 
     let embedding = match input.embedding {
-        Some(v) => normalize_vector(&v)
+        Some(vector) => normalize_vector(&vector)
             .unwrap_or_else(|| hash_ngram_embed(&input.content, DEFAULT_EMBEDDING_DIM)),
         None => hash_ngram_embed(&input.content, DEFAULT_EMBEDDING_DIM),
     };
@@ -1145,7 +1164,10 @@ pub(crate) fn get_episode_conn(
     .map_err(MnemopiError::from)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parameters mirror the columns of the facts table"
+)]
 pub(crate) fn insert_fact_conn(
     conn: &Connection,
     scope_key: &str,
@@ -1157,11 +1179,11 @@ pub(crate) fn insert_fact_conn(
     created_at_ms: u64,
 ) -> Result<FactRecord, MnemopiError> {
     let created_i64 = u64_to_i64(created_at_ms, "created_at_ms")?;
-    let conf = sanitize_finite_f64(confidence, 0.8, 0.0, 1.0);
+    let safe_confidence = sanitize_finite_f64(confidence, 0.8, 0.0, 1.0);
     conn.execute(
         "INSERT INTO facts (scope_key, episode_id, subject, predicate, object, confidence, created_at_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![scope_key, episode_id, subject, predicate, object, conf, created_i64],
+        params![scope_key, episode_id, subject, predicate, object, safe_confidence, created_i64],
     )?;
     let id = conn.last_insert_rowid();
     Ok(FactRecord {
@@ -1171,12 +1193,15 @@ pub(crate) fn insert_fact_conn(
         subject: subject.to_owned(),
         predicate: predicate.to_owned(),
         object: object.to_owned(),
-        confidence: conf,
+        confidence: safe_confidence,
         created_at_ms,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parameters mirror the columns of the triples table"
+)]
 pub(crate) fn insert_triple_conn(
     conn: &Connection,
     scope_key: &str,
@@ -1227,9 +1252,15 @@ pub(crate) fn map_episode_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Episo
 
     let content_digest = ContentDigest::from_hex(&digest_hex)
         .unwrap_or_else(|_| ContentDigest::sha256_of(content.as_bytes()));
-    let blob_ref = BlobRef::new(blob_ref_str).unwrap_or_else(|_| {
-        BlobRef::new(format!("blob:sha256:{}", content_digest.as_hex())).expect("valid blob_ref")
-    });
+    let blob_ref = BlobRef::new(blob_ref_str)
+        .or_else(|_| BlobRef::new(format!("blob:sha256:{}", content_digest.as_hex())))
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                14,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
     let metadata: serde_json::Value =
         serde_json::from_str(&metadata_json).unwrap_or_else(|_| serde_json::json!({}));
 
@@ -1254,7 +1285,7 @@ pub(crate) fn map_episode_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Episo
 }
 
 fn configure_and_init_schema(conn: &Connection, expect_wal: bool) -> Result<(), MnemopiError> {
-    let mode: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0))?;
+    let mode: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))?;
     if expect_wal && !mode.eq_ignore_ascii_case("wal") {
         return Err(MnemopiError::Internal(format!(
             "failed to enable WAL mode; got `{mode}`"
@@ -1415,11 +1446,14 @@ fn configure_and_init_schema(conn: &Connection, expect_wal: bool) -> Result<(), 
     let existing_belief_cols: Vec<String> = {
         let mut stmt = conn.prepare("PRAGMA table_info(belief_ledger)")?;
         let cols: Vec<String> = stmt
-            .query_map([], |r| r.get::<_, String>(1))?
+            .query_map([], |row| row.get::<_, String>(1))?
             .collect::<Result<Vec<_>, _>>()?;
         cols
     };
-    if !existing_belief_cols.iter().any(|c| c == "superseded_by") {
+    if !existing_belief_cols
+        .iter()
+        .any(|column| column == "superseded_by")
+    {
         conn.execute(
             "ALTER TABLE belief_ledger ADD COLUMN superseded_by TEXT",
             [],
@@ -1427,7 +1461,7 @@ fn configure_and_init_schema(conn: &Connection, expect_wal: bool) -> Result<(), 
     }
     if !existing_belief_cols
         .iter()
-        .any(|c| c == "supporting_episodes_json")
+        .any(|column| column == "supporting_episodes_json")
     {
         conn.execute(
             "ALTER TABLE belief_ledger ADD COLUMN supporting_episodes_json TEXT NOT NULL DEFAULT '[]'",

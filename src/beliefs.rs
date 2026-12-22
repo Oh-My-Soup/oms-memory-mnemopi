@@ -21,24 +21,28 @@ pub fn subject_slot_hash(scope_key: &str, claim_key: &str) -> SubjectSlotHash {
     hasher.update(scope_key.as_bytes());
     hasher.update(b"\x00");
     hasher.update(claim_key.as_bytes());
-    let digest = hasher.finalize();
-    SubjectSlotHash::new(u64::from_le_bytes([
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-    ]))
+    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = <[u8; 32]>::from(hasher.finalize());
+    SubjectSlotHash::new(u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]))
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is clamped to 0..=1 before scaling by MAX_CONFIDENCE_BP"
+)]
 fn confidence_to_bp(confidence: f64) -> u16 {
     let clamped = sanitize_finite_f64(confidence, 0.5, 0.0, 1.0);
     let bp = (clamped * f64::from(MAX_CONFIDENCE_BP)).round();
     (bp as u16).min(MAX_CONFIDENCE_BP)
 }
 
-fn kernel_status_to_db(status: KernelBeliefStatus) -> Result<BeliefStatus, MnemopiError> {
+fn kernel_status_to_db(status: KernelBeliefStatus) -> BeliefStatus {
     match status {
-        KernelBeliefStatus::Active => Ok(BeliefStatus::Active),
-        KernelBeliefStatus::Superseded { .. } => Ok(BeliefStatus::Superseded),
-        KernelBeliefStatus::Contradicted { .. } => Ok(BeliefStatus::Contradicted),
-        KernelBeliefStatus::Retracted { .. } => Ok(BeliefStatus::Superseded),
+        KernelBeliefStatus::Active => BeliefStatus::Active,
+        KernelBeliefStatus::Superseded { .. } | KernelBeliefStatus::Retracted { .. } => {
+            BeliefStatus::Superseded
+        }
+        KernelBeliefStatus::Contradicted { .. } => BeliefStatus::Contradicted,
     }
 }
 
@@ -254,8 +258,8 @@ impl BeliefLedger {
         for row in &existing_active {
             let kid = kernel
                 .assert_superseding_belief(slot_hash, confidence_to_bp(row.confidence))
-                .map_err(|e| {
-                    MnemopiError::Internal(format!("mnemopi kernel belief seed failed: {e:?}"))
+                .map_err(|error| {
+                    MnemopiError::Internal(format!("mnemopi kernel belief seed failed: {error:?}"))
                 })?;
             seeded_ids.push((row.belief_id.clone(), kid));
         }
@@ -299,8 +303,8 @@ impl BeliefLedger {
             } else {
                 kernel.assert_superseding_belief(slot_hash, new_conf_bp)
             }
-            .map_err(|e| {
-                MnemopiError::Internal(format!("mnemopi kernel belief revision failed: {e:?}"))
+            .map_err(|error| {
+                MnemopiError::Internal(format!("mnemopi kernel belief revision failed: {error:?}"))
             })?;
 
             if !kernel.check_inv() {
@@ -309,7 +313,7 @@ impl BeliefLedger {
                 ));
             }
             let recallable = kernel.filter_recallable_belief_ids();
-            if recallable.len() != 1 || recallable[0] != new_kid {
+            if recallable != [new_kid] {
                 return Err(MnemopiError::Internal(
                     "mnemopi kernel single-active recall invariant violated".to_owned(),
                 ));
@@ -328,7 +332,7 @@ impl BeliefLedger {
                         "conflicting prior belief was not suppressed by kernel".to_owned(),
                     ));
                 }
-                let next_status = kernel_status_to_db(kernel_entry.status)?;
+                let next_status = kernel_status_to_db(kernel_entry.status);
                 tx.execute(
                     "UPDATE belief_ledger
                      SET status = ?1, superseded_by = ?2
@@ -394,9 +398,9 @@ impl BeliefLedger {
             let new_conf_bp = confidence_to_bp(new_confidence);
             let new_kid = kernel
                 .assert_superseding_belief(slot_hash, new_conf_bp)
-                .map_err(|e| {
+                .map_err(|error| {
                     MnemopiError::Internal(format!(
-                        "mnemopi kernel confirmation transition failed: {e:?}"
+                        "mnemopi kernel confirmation transition failed: {error:?}"
                     ))
                 })?;
             if !kernel.check_inv() {
@@ -405,7 +409,7 @@ impl BeliefLedger {
                 ));
             }
             let recallable = kernel.filter_recallable_belief_ids();
-            if recallable.len() != 1 || recallable[0] != new_kid {
+            if recallable != [new_kid] {
                 return Err(MnemopiError::Internal(
                     "mnemopi kernel single-active confirmation invariant violated".to_owned(),
                 ));
@@ -420,7 +424,7 @@ impl BeliefLedger {
             let prev_supporting_json: String = tx.query_row(
                 "SELECT supporting_episodes_json FROM belief_ledger WHERE belief_id = ?1",
                 params![prev.belief_id],
-                |r| r.get(0),
+                |row| row.get(0),
             )?;
             let mut supporting: Vec<String> =
                 serde_json::from_str(&prev_supporting_json).unwrap_or_default();
@@ -481,8 +485,10 @@ impl BeliefLedger {
             let new_conf_bp = confidence_to_bp(new_confidence);
             let new_kid = kernel
                 .assert_superseding_belief(slot_hash, new_conf_bp)
-                .map_err(|e| {
-                    MnemopiError::Internal(format!("mnemopi kernel belief insert failed: {e:?}"))
+                .map_err(|error| {
+                    MnemopiError::Internal(format!(
+                        "mnemopi kernel belief insert failed: {error:?}"
+                    ))
                 })?;
             if !kernel.check_inv() {
                 return Err(MnemopiError::Internal(
@@ -490,7 +496,7 @@ impl BeliefLedger {
                 ));
             }
             let recallable = kernel.filter_recallable_belief_ids();
-            if recallable.len() != 1 || recallable[0] != new_kid {
+            if recallable != [new_kid] {
                 return Err(MnemopiError::Internal(
                     "mnemopi kernel single-active insert invariant violated".to_owned(),
                 ));
@@ -581,11 +587,11 @@ impl BeliefLedger {
              WHERE scope_key = ?1",
         )?;
         let mut by_episode: BTreeMap<String, Vec<BeliefStatus>> = BTreeMap::new();
-        let rows = stmt.query_map(params![scope_key], |r| {
+        let rows = stmt.query_map(params![scope_key], |row| {
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
             ))
         })?;
         for row in rows {
@@ -662,28 +668,28 @@ impl BeliefLedger {
     }
 }
 
-fn map_belief_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BeliefRecord> {
-    let status_str: String = r.get(5)?;
+fn map_belief_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BeliefRecord> {
+    let status_str: String = row.get(5)?;
     let status = match status_str.as_str() {
         "Active" | "active" => BeliefStatus::Active,
         "Superseded" | "superseded" => BeliefStatus::Superseded,
         _ => BeliefStatus::Contradicted,
     };
-    let authority_str: String = r.get(10)?;
-    let is_corr: i64 = r.get(11)?;
+    let authority_str: String = row.get(10)?;
+    let is_corr: i64 = row.get(11)?;
     Ok(BeliefRecord {
-        belief_id: r.get(0)?,
-        scope_key: r.get(1)?,
-        claim_key: r.get(2)?,
-        stance: r.get(3)?,
-        evidence_digest: r.get(4)?,
+        belief_id: row.get(0)?,
+        scope_key: row.get(1)?,
+        claim_key: row.get(2)?,
+        stance: row.get(3)?,
+        evidence_digest: row.get(4)?,
         status,
-        superseded_by: r.get(6)?,
-        episode_id: r.get(7)?,
-        surprise_score: r.get(8)?,
-        confidence: r.get(9)?,
+        superseded_by: row.get(6)?,
+        episode_id: row.get(7)?,
+        surprise_score: row.get(8)?,
+        confidence: row.get(9)?,
         authority: BeliefAuthority::parse(&authority_str),
         is_correction: is_corr != 0,
-        created_at_ms: u64::try_from(r.get::<_, i64>(12)?).unwrap_or(0),
+        created_at_ms: u64::try_from(row.get::<_, i64>(12)?).unwrap_or(0),
     })
 }
