@@ -1617,3 +1617,25 @@ async fn a_deletion_stays_in_force_after_the_clock_is_set_back() {
         .expect_err("the first deletion must stay in force");
     assert!(matches!(late, SdkError::MemoryDeleted(_)), "{late}");
 }
+
+/// A memory that was stored on purpose is recalled by its age alone, however much was said since.
+#[tokio::test]
+async fn retained_exchanges_do_not_crowd_out_a_stored_memory() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let project = test_scope("crowded");
+    let mut stored = NewEpisodeInput::new(scope_key(&project), "Releases happen on Thursdays");
+    stored.created_at_ms = Some(1_740_000_000_000);
+    mem.insert_episode(stored).expect("store memory");
+
+    for entry_id in 1..=70_u64 {
+        let text = format!("zeppelin number {entry_id}");
+        let payload = message_payload(MessageRole::User, &text);
+        retain(&mem, 1, entry_id, &payload, &project)
+            .await
+            .expect("retain exchange");
+    }
+    assert_eq!(
+        recalled_texts(&mem, 2, "what should we do", &project).await,
+        ["Releases happen on Thursdays"]
+    );
+}

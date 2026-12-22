@@ -357,16 +357,28 @@ pub fn polyphonic_recall(
     let now_ms = options.now_ms.unwrap_or_else(now_unix_ms);
 
     let v_fts = fts_voice_excluding(conn, scope_key, query, options.exclude_session)?;
-    let v_vec = vector_voice(
+    // A scope has many retained exchanges. Recency or a loose vector match alone would add
+    // unrelated talk to every prompt, so one of the words has to match. The others are left out
+    // here already, or they would take all the places of the memories that were stored on purpose.
+    let matched_ids: Vec<&str> = v_fts.iter().map(|hit| hit.episode_id.as_str()).collect();
+    let matched_ids = serde_json::to_string(&matched_ids)?;
+    let v_vec = vector_voice_among(
         conn,
         scope_key,
         query,
         options.query_embedding.as_deref(),
         options.min_vector_cosine,
+        Some(&matched_ids),
     )?;
     let v_graph = graph_voice(conn, scope_key, query)?;
     let v_fact = fact_voice(conn, scope_key, query)?;
-    let v_temporal = temporal_voice(conn, scope_key, now_ms, options.temporal_decay_days)?;
+    let v_temporal = temporal_voice_among(
+        conn,
+        scope_key,
+        now_ms,
+        options.temporal_decay_days,
+        Some(&matched_ids),
+    )?;
 
     let fused = combine_voices_rrf(&[v_fts, v_vec, v_graph, v_fact, v_temporal], options.rrf_k);
     if fused.is_empty() {
@@ -389,8 +401,7 @@ pub fn polyphonic_recall(
         if episode.forgotten || episode.invalidated || episode.scope_key != scope_key {
             continue;
         }
-        // A scope has many retained exchanges. Recency or a loose vector match alone would add
-        // unrelated talk to every prompt, so one of the words has to match.
+        // Facts and triples can belong to a retained exchange too.
         if episode.tier == EXCHANGE_TIER && !voice_scores.contains_key(&PolyphonicVoice::Fts) {
             continue;
         }
@@ -585,6 +596,19 @@ pub fn vector_voice(
     query_embedding: Option<&[f32]>,
     min_cosine: f64,
 ) -> Result<Vec<VoiceHit>, MnemopiError> {
+    vector_voice_among(conn, scope_key, query, query_embedding, min_cosine, None)
+}
+
+/// [`vector_voice`] with only those retained exchanges whose IDs are in `exchange_ids`, a JSON
+/// array. `None` allows all of them.
+fn vector_voice_among(
+    conn: &Connection,
+    scope_key: &str,
+    query: &str,
+    query_embedding: Option<&[f32]>,
+    min_cosine: f64,
+    exchange_ids: Option<&str>,
+) -> Result<Vec<VoiceHit>, MnemopiError> {
     let min_cosine = sanitize_finite_f64(min_cosine, 0.05, -1.0, 1.0);
     let q_vec = if let Some(external) = query_embedding {
         match normalize_vector(external) {
@@ -606,9 +630,13 @@ pub fn vector_voice(
                 access_count, embedding_blob, binary_vec, forgotten, invalidated, placement,
                 content_digest, blob_ref, metadata_json
          FROM episodic_memory
-         WHERE scope_key = ?1 AND forgotten = 0 AND invalidated = 0",
+         WHERE scope_key = ?1 AND forgotten = 0 AND invalidated = 0
+           AND (?2 IS NULL OR tier != ?3 OR id IN (SELECT value FROM json_each(?2)))",
     )?;
-    let rows = stmt.query_map(params![scope_key], map_episode_row)?;
+    let rows = stmt.query_map(
+        params![scope_key, exchange_ids, EXCHANGE_TIER],
+        map_episode_row,
+    )?;
 
     let mut hits = Vec::new();
     for row in rows {
@@ -880,16 +908,28 @@ pub fn fact_voice(
 
 /// Voice 5: Exponential recency decay weighted by episode importance
 /// (`exp(-age_days / decay_days) * importance`, matching `polyphonic-recall.ts`).
-#[expect(
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    reason = "VOICE_MAX_RESULTS is 64, and the age in milliseconds only feeds an approximate decay weight"
-)]
 pub fn temporal_voice(
     conn: &Connection,
     scope_key: &str,
     now_ms: u64,
     decay_days: f64,
+) -> Result<Vec<VoiceHit>, MnemopiError> {
+    temporal_voice_among(conn, scope_key, now_ms, decay_days, None)
+}
+
+/// [`temporal_voice`] with only those retained exchanges whose IDs are in `exchange_ids`, a JSON
+/// array. `None` allows all of them.
+#[expect(
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    reason = "VOICE_MAX_RESULTS is 64, and the age in milliseconds only feeds an approximate decay weight"
+)]
+fn temporal_voice_among(
+    conn: &Connection,
+    scope_key: &str,
+    now_ms: u64,
+    decay_days: f64,
+    exchange_ids: Option<&str>,
 ) -> Result<Vec<VoiceHit>, MnemopiError> {
     let tau = if decay_days.is_finite() && decay_days > 0.0 {
         decay_days
@@ -900,16 +940,25 @@ pub fn temporal_voice(
         "SELECT id, created_at_ms, importance
          FROM episodic_memory
          WHERE scope_key = ?1 AND forgotten = 0 AND invalidated = 0
+           AND (?3 IS NULL OR tier != ?4 OR id IN (SELECT value FROM json_each(?3)))
          ORDER BY created_at_ms DESC, id ASC
          LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![scope_key, VOICE_MAX_RESULTS as i64], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
-            row.get::<_, f64>(2)?,
-        ))
-    })?;
+    let rows = stmt.query_map(
+        params![
+            scope_key,
+            VOICE_MAX_RESULTS as i64,
+            exchange_ids,
+            EXCHANGE_TIER
+        ],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                row.get::<_, f64>(2)?,
+            ))
+        },
+    )?;
 
     let mut hits = Vec::new();
     for row in rows {
