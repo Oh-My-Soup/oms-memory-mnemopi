@@ -156,7 +156,7 @@ impl MnemopiStore {
             )
             .optional()?;
         if erased_later.is_some() {
-            return Err(MnemopiError::InvalidArgument(format!(
+            return Err(MnemopiError::MemoryDeleted(format!(
                 "retention record `{}` is older than the deletion of its memory scope",
                 record.idempotency_key
             )));

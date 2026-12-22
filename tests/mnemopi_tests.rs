@@ -1494,7 +1494,7 @@ async fn deleting_a_project_leaves_no_retained_bytes() {
     let late = retain(&mem, 1, 1, &payload, &project)
         .await
         .expect_err("an exchange from before the deletion must stay deleted");
-    assert!(matches!(late, SdkError::InvalidArgument(_)), "{late}");
+    assert!(matches!(late, SdkError::MemoryDeleted(_)), "{late}");
 
     drop(mem);
     let _ = std::fs::remove_dir_all(&tmp_dir);

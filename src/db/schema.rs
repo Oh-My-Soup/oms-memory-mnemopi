@@ -5,6 +5,7 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
+use oms_platform_user::private;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use super::error::MnemopiError;
@@ -14,8 +15,8 @@ use super::error::MnemopiError;
 /// that another thread opened in the meantime.
 static CREATE_LOCK: Mutex<()> = Mutex::new(());
 
-/// Refuse a symlinked database, and create a missing one with mode `0o600` before SQLite opens it.
-/// SQLite itself would create it with the umask permissions.
+/// Refuse a symlinked database, and create a missing one for this user alone before SQLite opens
+/// it. SQLite itself would create it with the default permissions.
 pub(super) fn prepare_private_sqlite_file(path: &Path) -> Result<(), MnemopiError> {
     if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err(MnemopiError::InvalidArgument(format!(
@@ -24,16 +25,9 @@ pub(super) fn prepare_private_sqlite_file(path: &Path) -> Result<(), MnemopiErro
         )));
     }
 
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
     let _guard = CREATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     // Close the file here, before the guard is released.
-    let created = options.open(path).map(drop);
+    let created = private::create_new_file(path).map(drop);
     match created {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
@@ -44,36 +38,25 @@ pub(super) fn prepare_private_sqlite_file(path: &Path) -> Result<(), MnemopiErro
     }
 }
 
-/// Set mode `0o600` on a database that already existed, and on its WAL and SHM files.
+/// Restrict a database that already existed, and its WAL and SHM files, to this user.
 pub(super) fn harden_sqlite_db_files(path: &Path) -> Result<(), MnemopiError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
-            |error| {
-                MnemopiError::Internal(format!(
-                    "failed to set 0o600 on SQLite database `{}`: {error}",
-                    path.display()
-                ))
-            },
-        )?;
-        for suffix in ["-wal", "-shm"] {
-            let mut sidecar = path.as_os_str().to_os_string();
-            sidecar.push(suffix);
-            let sidecar_path = Path::new(&sidecar);
-            if std::fs::symlink_metadata(sidecar_path).is_ok_and(|meta| meta.is_file()) {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best effort: SQLite may remove a sidecar between the stat and the chmod"
-                )]
-                let _ =
-                    std::fs::set_permissions(sidecar_path, std::fs::Permissions::from_mode(0o600));
-            }
+    private::restrict_existing(path).map_err(|error| {
+        MnemopiError::Internal(format!(
+            "failed to set 0o600 on SQLite database `{}`: {error}",
+            path.display()
+        ))
+    })?;
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar_path = Path::new(&sidecar);
+        if std::fs::symlink_metadata(sidecar_path).is_ok_and(|meta| meta.is_file()) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best effort: SQLite may remove a sidecar between the stat and the chmod"
+            )]
+            let _ = private::restrict_existing(sidecar_path);
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
     }
     Ok(())
 }
@@ -126,6 +109,8 @@ pub(super) fn configure_and_init_schema(
     }
     conn.execute_batch(
         "PRAGMA synchronous = FULL;
+         PRAGMA fullfsync = ON;
+         PRAGMA checkpoint_fullfsync = ON;
          PRAGMA foreign_keys = ON;
          PRAGMA secure_delete = ON;
          PRAGMA busy_timeout = 5000;

@@ -6,6 +6,7 @@ use std::{
 };
 
 use oms_contracts::{BlobRef, ExecutionContextScope};
+use oms_platform_user::private;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
@@ -38,12 +39,12 @@ impl std::fmt::Debug for MnemopiStore {
 impl MnemopiStore {
     /// Open or create a file-backed SQLite WAL + FTS5 store.
     ///
-    /// The database file has mode `0o600`, and a symlinked path is refused.
+    /// Only this user can open the database file, and a symlinked path is refused.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, MnemopiError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() && !parent.is_dir() {
+                private::create_dir_all(parent)?;
             }
         }
         prepare_private_sqlite_file(path)?;

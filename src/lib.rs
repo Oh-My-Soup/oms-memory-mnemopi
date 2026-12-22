@@ -64,6 +64,23 @@ use crate::db::EXCHANGE_TIER;
 /// Messages of earlier sessions that one prompt gets. Each has at most 2 KiB.
 const MAX_RECALLED_EXCHANGES: usize = 5;
 
+/// Target triple of this build. Cargo only tells it to build scripts, and a crate with one needs an
+/// extra approval in a static profile.
+fn host_target_triple() -> String {
+    let system = if cfg!(target_os = "macos") {
+        "apple-darwin"
+    } else if cfg!(all(windows, target_env = "gnu")) {
+        "pc-windows-gnu"
+    } else if cfg!(windows) {
+        "pc-windows-msvc"
+    } else if cfg!(target_env = "musl") {
+        "unknown-linux-musl"
+    } else {
+        "unknown-linux-gnu"
+    };
+    format!("{}-{system}", std::env::consts::ARCH)
+}
+
 /// Pure-Rust Mnemopi cognitive memory system implementing [`oms_sdk::MemorySystem`].
 #[derive(Clone)]
 pub struct MnemopiMemorySystem {
@@ -83,7 +100,8 @@ impl std::fmt::Debug for MnemopiMemorySystem {
 }
 
 impl MnemopiMemorySystem {
-    /// Deterministic default [`ModuleIdentity`] matching `oms-module.toml`.
+    /// Deterministic default [`ModuleIdentity`] matching `oms-module.toml`, with the target that
+    /// this crate was built for.
     #[expect(
         clippy::expect_used,
         reason = "every identifier is a fixed valid literal, so construction cannot fail"
@@ -95,8 +113,7 @@ impl MnemopiMemorySystem {
             publisher_id: PublisherId::new("oms-dev").expect("static PublisherId"),
             module_id: ModuleId::new("oms/memory-mnemopi").expect("static ModuleId"),
             version: Version::new(0, 1, 0),
-            target_triple: TargetTriple::new("x86_64-unknown-linux-gnu")
-                .expect("static TargetTriple"),
+            target_triple: TargetTriple::new(host_target_triple()).expect("static TargetTriple"),
             transport: ModuleTransport::StaticRust,
             artifact_digest: ArtifactDigest::sha256_of(b"oms/memory-mnemopi:0.1.0"),
         }

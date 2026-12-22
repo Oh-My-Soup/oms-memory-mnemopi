@@ -19,6 +19,8 @@ pub enum MnemopiError {
     InvalidArgument(String),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("memory was deleted: {0}")]
+    MemoryDeleted(String),
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -28,6 +30,7 @@ impl From<MnemopiError> for SdkError {
         match err {
             MnemopiError::InvalidArgument(msg) => Self::InvalidArgument(msg),
             MnemopiError::NotFound(msg) => Self::NotFound(msg),
+            MnemopiError::MemoryDeleted(msg) => Self::MemoryDeleted(msg),
             MnemopiError::Contract(contract) => Self::Contract(contract),
             other => Self::Internal(other.to_string()),
         }
