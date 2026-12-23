@@ -1616,6 +1616,196 @@ async fn deleting_a_session_removes_its_messages_from_the_project() {
     );
 }
 
+/// A message can still be on its way when its session is deleted. It is refused, but a message of
+/// another branch and a later one of a session with the same ID are stored.
+#[tokio::test]
+async fn a_late_message_of_a_deleted_session_is_refused() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let project = test_scope("late-message");
+    let payload = message_payload(MessageRole::User, "The zeppelin lands in Frankfurt");
+    retain(&mem, 1, 1, &payload, &project)
+        .await
+        .expect("retain exchange");
+    mem.delete_scope(&ExecutionContextScope::Session {
+        session_id: SessionId::new(1),
+        branch_id: BranchId::new(1),
+    })
+    .await
+    .expect("delete session");
+
+    let late = retain(&mem, 1, 1, &payload, &project)
+        .await
+        .expect_err("the message is older than the deletion of its session");
+    assert!(matches!(late, SdkError::MemoryDeleted(_)), "{late}");
+    let none: [String; 0] = [];
+    assert_eq!(recalled_texts(&mem, 3, "zeppelin", &project).await, none);
+
+    for (branch, created_at_unix_ms) in [(2, 1_750_000_000_001), (1, 9_000_000_000_000)] {
+        let record = RetentionRecord {
+            idempotency_key: IdempotencyKey::new(format!("ret:1:{branch}:1:mnemopi"))
+                .expect("valid key"),
+            exchange_entry_id: 1,
+            module_id: mem.module_identity().module_id.clone(),
+            session_id: SessionId::new(1),
+            branch_id: BranchId::new(branch),
+            status: RetentionStatus::RetentionRequested,
+            payload_ref: payload_ref(&payload),
+            created_at_unix_ms,
+            acknowledged_at_unix_ms: None,
+        };
+        mem.retain_exchange(record, &payload, &project)
+            .await
+            .expect("the deletion does not cover this message");
+    }
+    assert_eq!(
+        mem.scope_counts(&project)
+            .expect("count rows")
+            .retention_log,
+        2
+    );
+}
+
+/// What was derived from a message, and its text from before an edit, are deleted with it.
+#[tokio::test]
+async fn deleting_a_session_removes_what_belongs_to_its_messages() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let project = test_scope("derived");
+    let skey = scope_key(&project);
+    let payload = message_payload(MessageRole::User, "The zeppelin uses helium");
+    retain(&mem, 1, 1, &payload, &project)
+        .await
+        .expect("retain exchange");
+    let memory = mem
+        .insert_episode(NewEpisodeInput::new(&skey, "The balloon uses hot air"))
+        .expect("store memory")
+        .id;
+    let message = "ep_ret:1:1:1:mnemopi".to_owned();
+    for (episode_id, subject, object) in [
+        (&message, "zeppelin", "helium"),
+        (&memory, "balloon", "hot air"),
+    ] {
+        mem.insert_fact(&skey, episode_id, subject, "uses", object, 0.9)
+            .expect("insert fact");
+        mem.insert_triple(&skey, episode_id, subject, "uses", object, 1.0)
+            .expect("insert triple");
+        mem.observe_belief(BeliefObservation::new(
+            &skey,
+            format!("{subject}:uses"),
+            object,
+            episode_id,
+        ))
+        .expect("observe belief");
+    }
+    mem.edit_memory(MemoryEditOp::Update {
+        episode_id: message,
+        new_content: "The zeppelin uses hydrogen".to_owned(),
+        new_embedding: None,
+    })
+    .expect("update message");
+
+    mem.delete_scope(&ExecutionContextScope::Session {
+        session_id: SessionId::new(1),
+        branch_id: BranchId::new(1),
+    })
+    .await
+    .expect("delete session");
+    let facts = mem.store().list_facts(&skey).expect("list facts");
+    let triples = mem.store().list_triples(&skey).expect("list triples");
+    let beliefs = mem.list_beliefs(&skey).expect("list beliefs");
+    assert_eq!((facts.len(), triples.len(), beliefs.len()), (1, 1, 1));
+    assert_eq!(facts[0].episode_id, memory);
+    assert_eq!(triples[0].episode_id, memory);
+    assert_eq!(beliefs[0].episode_id, memory);
+    let counts = mem.scope_counts(&project).expect("count rows");
+    assert_eq!((counts.episodic_memory, counts.contribution_blobs), (1, 1));
+}
+
+/// An update drops the old text, unless another episode of the scope has the same one.
+#[test]
+fn updating_a_memory_removes_its_old_text() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let project = test_scope("updated-text");
+    let store = || {
+        mem.insert_episode(NewEpisodeInput::new(
+            scope_key(&project),
+            "Deploy on Fridays",
+        ))
+        .expect("store memory")
+    };
+    let first = store();
+    let second = store();
+    let update = |episode_id: &str, text: &str| {
+        mem.edit_memory(MemoryEditOp::Update {
+            episode_id: episode_id.to_owned(),
+            new_content: text.to_owned(),
+            new_embedding: None,
+        })
+        .expect("update memory");
+    };
+    let has_old_text = || mem.load_contribution_bytes(&first.blob_ref).is_ok();
+
+    update(&first.id, "Deploy on Mondays");
+    assert!(has_old_text(), "the second memory still has this text");
+    update(&second.id, "Deploy on Fridays");
+    assert!(has_old_text(), "the update did not change the text");
+    update(&second.id, "Deploy on Tuesdays");
+    assert!(!has_old_text());
+}
+
+/// An older build deleted a session from the log, but left its messages in the project. The next
+/// deletion removes them, and a new message with the same key takes the place of the old one.
+#[tokio::test]
+async fn messages_that_an_older_build_left_behind_are_removed() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let project = test_scope("left-behind");
+    for (session, text) in [
+        (1, "The zeppelin lands in Frankfurt"),
+        (2, "The zeppelin lands in Bremen"),
+        (3, "The zeppelin needs helium"),
+    ] {
+        let payload = message_payload(MessageRole::User, text);
+        retain(&mem, session, 1, &payload, &project)
+            .await
+            .expect("retain exchange");
+    }
+    mem.store()
+        .lock()
+        .expect("lock sqlite")
+        .execute("DELETE FROM retention_log WHERE session_id IN (1, 2)", [])
+        .expect("delete log entries");
+
+    mem.delete_scope(&ExecutionContextScope::Session {
+        session_id: SessionId::new(1),
+        branch_id: BranchId::new(1),
+    })
+    .await
+    .expect("delete session");
+    let payload = message_payload(MessageRole::User, "The zeppelin lands in Hamburg");
+    retain(&mem, 2, 1, &payload, &project)
+        .await
+        .expect("retain another exchange with a known key");
+
+    let mut texts = recalled_texts(&mem, 4, "zeppelin", &project).await;
+    texts.sort();
+    assert_eq!(
+        texts,
+        [
+            "The user said in an earlier session:\nThe zeppelin lands in Hamburg",
+            "The user said in an earlier session:\nThe zeppelin needs helium",
+        ]
+    );
+    let counts = mem.scope_counts(&project).expect("count rows");
+    assert_eq!(
+        (
+            counts.retention_log,
+            counts.episodic_memory,
+            counts.fts_episodes,
+            counts.contribution_blobs
+        ),
+        (2, 2, 2, 2)
+    );
+}
+
 /// The clock was ahead when the project was deleted, and is set back before the next deletion.
 #[tokio::test]
 async fn a_deletion_stays_in_force_after_the_clock_is_set_back() {
@@ -1695,6 +1885,44 @@ async fn matching_exchanges_do_not_crowd_out_a_stored_memory() {
     let texts = recalled_texts(&mem, 2, "release", &project).await;
     assert_eq!(texts.len(), 6, "{texts:?}");
     assert!(texts.iter().any(|text| text == memory), "{texts:?}");
+}
+
+/// A message that says almost the same as a stored memory does not take its place, even if it
+/// matches the prompt better.
+#[tokio::test]
+async fn a_similar_exchange_does_not_push_out_a_stored_memory() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let project = test_scope("near-duplicate");
+    let sentence = |branch: &str| {
+        format!(
+            "Deploy the billing service to production only from the {branch} branch after the full test suite passes"
+        )
+    };
+    let memory = sentence("release");
+    let said = sentence("main");
+    assert!(jaccard_similarity(&memory, &said) > 0.8);
+    let mut stored = NewEpisodeInput::new(scope_key(&project), &memory);
+    stored.created_at_ms = Some(1_740_000_000_000);
+    mem.insert_episode(stored).expect("store memory");
+    retain(
+        &mem,
+        1,
+        1,
+        &message_payload(MessageRole::User, &said),
+        &project,
+    )
+    .await
+    .expect("retain exchange");
+
+    let query = "do we deploy billing from main";
+    let texts = recalled_texts(&mem, 2, query, &project).await;
+    assert_eq!(
+        texts,
+        [
+            format!("The user said in an earlier session:\n{said}"),
+            memory
+        ]
+    );
 }
 
 /// A memory that was stored on purpose is found by its meaning and its age, without a common word.

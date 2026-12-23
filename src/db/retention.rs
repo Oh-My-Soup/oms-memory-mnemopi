@@ -1,6 +1,6 @@
 //! Retained exchanges and the episodes made from them.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, slice};
 
 use oms_contracts::{
     CanonicalMessage, ContentBlock, ContentDigest, ExecutionContextScope, IdempotencyKey,
@@ -106,8 +106,8 @@ impl MnemopiStore {
     /// Store a message of a retained exchange in `scope`, idempotently by `idempotency_key`.
     /// Returns `Ok(true)` if it was stored now, `Ok(false)` if it was already present.
     ///
-    /// - Fails unless `payload_bytes` match the digest in `record.payload_ref`, and if the scope
-    ///   was deleted after the exchange.
+    /// - Fails unless `payload_bytes` match the digest in `record.payload_ref`, and if the scope or
+    ///   the session branch of the exchange was deleted after it.
     /// - Text of the user and the assistant becomes an episode that recall finds. Tool output is
     ///   kept in `retention_log` only: it can come from a web page or a foreign file, which must
     ///   not speak to later sessions as a memory.
@@ -130,6 +130,10 @@ impl MnemopiStore {
         }
 
         let skey = scope_key(scope);
+        let session_key = scope_key(&ExecutionContextScope::Session {
+            session_id: record.session_id,
+            branch_id: record.branch_id,
+        });
         let sid_i64 = u64_to_i64(record.session_id.as_u64(), "session_id")?;
         let bid_i64 = u64_to_i64(record.branch_id.as_u64(), "branch_id")?;
         let entry_i64 = u64_to_i64(record.exchange_entry_id, "exchange_entry_id")?;
@@ -152,14 +156,14 @@ impl MnemopiStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let erased_later: Option<i64> = tx
             .query_row(
-                "SELECT 1 FROM scope_erasures WHERE scope_key = ?1 AND erased_at_ms > ?2",
-                params![skey, created_i64],
+                "SELECT 1 FROM scope_erasures WHERE scope_key IN (?1, ?2) AND erased_at_ms > ?3",
+                params![skey, session_key, created_i64],
                 |row| row.get(0),
             )
             .optional()?;
         if erased_later.is_some() {
             return Err(MnemopiError::MemoryDeleted(format!(
-                "retention record `{}` is older than the deletion of its memory scope",
+                "retention record `{}` is older than the deletion of its memory scope or session",
                 record.idempotency_key
             )));
         }
@@ -179,6 +183,18 @@ impl MnemopiStore {
             }
             _ => record.idempotency_key.as_str().to_owned(),
         };
+
+        // Older builds deleted the log entry of a message but not its episode, which has the ID
+        // that the new one needs.
+        let is_left_behind: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM episodic_memory WHERE id = ?1)
+                AND NOT EXISTS (SELECT 1 FROM retention_log WHERE idempotency_key = ?2)",
+            params![episode_id(&stored_key), stored_key],
+            |row| row.get(0),
+        )?;
+        if is_left_behind {
+            remove_retained_tx(&tx, slice::from_ref(&stored_key))?;
+        }
 
         // Pruning goes by this time, so it must not go back when the clock is set back. The new
         // message would count as the oldest one, and be removed at once.
@@ -305,7 +321,8 @@ fn prune_retained_tx(
     remove_retained_tx(tx, &expired)
 }
 
-/// Remove the retained messages of a session branch, also those in the scope of a project.
+/// Remove the retained messages of a session branch, also those in the scope of a project and those
+/// that older builds left behind without a log entry.
 pub(super) fn remove_retained_of_branch_tx(
     tx: &Transaction<'_>,
     session_id: i64,
@@ -314,9 +331,17 @@ pub(super) fn remove_retained_of_branch_tx(
     let retained: Vec<String> = tx
         .prepare(
             "SELECT idempotency_key FROM retention_log
-             WHERE session_id = ?1 AND branch_id = ?2",
+             WHERE session_id = ?1 AND branch_id = ?2
+             UNION
+             SELECT substr(id, length(?4) + 1) FROM episodic_memory
+             WHERE tier = ?3 AND substr(id, 1, length(?4)) = ?4
+               AND json_extract(metadata_json, '$.session_id') = ?1
+               AND json_extract(metadata_json, '$.branch_id') = ?2",
         )?
-        .query_map(params![session_id, branch_id], |row| row.get(0))?
+        .query_map(
+            params![session_id, branch_id, EXCHANGE_TIER, episode_id("")],
+            |row| row.get(0),
+        )?
         .collect::<Result<_, _>>()?;
     remove_retained_tx(tx, &retained)
 }
@@ -326,19 +351,24 @@ fn remove_retained_tx(tx: &Transaction<'_>, keys: &[String]) -> Result<(), Mnemo
     if keys.is_empty() {
         return Ok(());
     }
-    // One statement for all entries of the index, and one for the blobs of a scope. Each of them
-    // reads the whole table or scope, so one for each message would take seconds.
+    // One statement for all entries of a table, and one for the blobs of a scope. Some of them read
+    // the whole table or scope, so one for each message would take seconds.
     let ids: Vec<String> = keys.iter().map(|key| episode_id(key)).collect();
-    tx.execute(
-        "DELETE FROM fts_episodes WHERE episode_id IN (SELECT value FROM json_each(?1))",
-        params![serde_json::to_string(&ids)?],
-    )?;
+    let ids_json = serde_json::to_string(&ids)?;
+    for table in [
+        "fts_episodes",
+        "facts",
+        "triples",
+        "belief_ledger",
+        "reward_ledger",
+    ] {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE episode_id IN (SELECT value FROM json_each(?1))"),
+            params![ids_json],
+        )?;
+    }
     let mut blobs_by_scope: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (key, id) in keys.iter().zip(&ids) {
-        tx.execute(
-            "DELETE FROM reward_ledger WHERE episode_id = ?1",
-            params![id],
-        )?;
         let blob: Option<(String, String)> = tx
             .query_row(
                 "DELETE FROM episodic_memory WHERE id = ?1 RETURNING scope_key, blob_ref",

@@ -428,6 +428,13 @@ pub fn edit_memory(
                     episode_id,
                 ],
             )?;
+            // No deletion would find the old text later, because nothing refers to it any more.
+            tx.execute(
+                "DELETE FROM contribution_blobs
+                 WHERE scope_key = ?1 AND blob_ref = ?2
+                   AND blob_ref NOT IN (SELECT blob_ref FROM episodic_memory WHERE scope_key = ?1)",
+                params![existing.scope_key, existing.blob_ref.as_str()],
+            )?;
             tx.execute(
                 "DELETE FROM fts_episodes WHERE episode_id = ?1",
                 params![episode_id],
