@@ -171,6 +171,7 @@ where
 }
 
 /// [`mmr_rerank`] that selects at most `max_limited` of the candidates for which `is_limited` holds.
+/// Such a candidate does not push out one of the others that is similar to it.
 #[expect(
     clippy::too_many_arguments,
     reason = "the parameters of mmr_rerank and the two of the limit"
@@ -219,13 +220,17 @@ fn mmr_rerank_limited<T>(
         let Some(newest) = selected.last() else {
             break;
         };
-        if is_limited(newest) {
+        let is_newest_limited = is_limited(newest);
+        if is_newest_limited {
             limited_count += 1;
             if limited_count == max_limited {
                 remaining.retain(|(candidate, _)| !is_limited(candidate));
             }
         }
         for (cand, max_sim) in &mut remaining {
+            if is_newest_limited && !is_limited(cand) {
+                continue;
+            }
             let sim = sanitize_finite_f64(similarity_fn(cand, newest), 0.0, 0.0, 1.0);
             if sim > *max_sim {
                 *max_sim = sim;
