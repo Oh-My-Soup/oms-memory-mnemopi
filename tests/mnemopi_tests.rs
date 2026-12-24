@@ -2419,3 +2419,66 @@ async fn deleting_a_session_keeps_shared_belief_suppression_for_surviving_episod
         "deleted session episode id must not remain in supporting_episodes_json: {supporting_json}"
     );
 }
+
+/// Quoted whitespace around predicates must not emit empty canonical relations or block later
+/// working memory items from consolidating in the same scope.
+#[test]
+fn quoted_whitespace_in_working_memory_does_not_poison_consolidation() {
+    for blank_relation in [
+        "separator is ' '",
+        "delimiter is \" \"",
+        "indent is '\t'",
+        "\" \" is whitespace",
+        "nested is '\" \"'",
+        "padding = '   '",
+    ] {
+        assert_eq!(
+            extract_relations_from_text(blank_relation),
+            Vec::new(),
+            "quoted whitespace in `{blank_relation}` must not produce a relation"
+        );
+    }
+
+    let valid = extract_relations_from_text("deploy_target is ' eu-west-1 '");
+    assert_eq!(valid.len(), 1);
+    assert_eq!(valid[0].subject, "deploy_target");
+    assert_eq!(valid[0].predicate, "is");
+    assert_eq!(valid[0].object, "eu-west-1");
+
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let scope = test_scope("quoted-whitespace-consolidate");
+    let skey = scope_key(&scope);
+
+    for (offset, content) in [
+        (1_000_u64, "separator is ' '"),
+        (2_000, "delimiter is \" \""),
+        (3_000, "indent is '\t'"),
+        (4_000, "\" \" is whitespace"),
+        (5_000, "Gateway depends on Redis"),
+        (6_000, "deploy_target is 'eu-west-1'"),
+    ] {
+        let mut item = WorkingMemoryInput::new(&skey, "sess-1", content);
+        item.created_at_ms = Some(1_750_000_000_000 + offset);
+        mem.retain_working(item).expect("retain working item");
+    }
+
+    let report = mem
+        .consolidate(&scope)
+        .expect("quoted whitespace must not poison consolidation");
+    assert_eq!(report.promoted_episode_ids.len(), 6);
+    assert_eq!(report.extracted_facts, 2);
+    assert_eq!(report.extracted_triples, 2);
+    assert_eq!(report.beliefs_recorded, 1);
+
+    let follow_up = mem.consolidate(&scope).expect("second consolidate");
+    assert_eq!(follow_up.promoted_episode_ids, Vec::<String>::new());
+
+    let hits = mem
+        .recall(&scope, "Gateway Redis", &RecallOptions::default())
+        .expect("recall later consolidated item");
+    assert!(
+        hits.iter()
+            .any(|hit| hit.episode.content == "Gateway depends on Redis"),
+        "later working memory item must be consolidated and recallable; got {hits:?}"
+    );
+}

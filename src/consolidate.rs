@@ -153,14 +153,16 @@ pub fn extract_relations_from_text(content: &str) -> Vec<ExtractedRelation> {
         // (Unicode `to_lowercase()` expands chars like `İ` from 2 bytes to 3 bytes).
         let lower = sentence.to_ascii_lowercase();
         for &(needle, canonical_pred) in PREDICATES {
-            if let Some((before, after)) = lower
-                .find(needle)
-                .and_then(|pos| Some((sentence.get(..pos)?, sentence.get(pos + needle.len()..)?)))
-            {
-                let subj = before.trim().trim_matches('"').trim_matches('\'');
-                let obj = after.trim().trim_matches('"').trim_matches('\'');
+            if let Some((before, after)) = lower.find(needle).and_then(|pos| {
+                let end = pos.checked_add(needle.len())?;
+                Some((sentence.get(..pos)?, sentence.get(end..)?))
+            }) {
+                let subj = trim_relation_endpoint(before);
+                let obj = trim_relation_endpoint(after);
                 if !subj.is_empty()
                     && !obj.is_empty()
+                    && !canonical_text(subj).is_empty()
+                    && !canonical_text(obj).is_empty()
                     && subj.split_whitespace().count() <= 5
                     && obj.split_whitespace().count() <= 6
                 {
@@ -176,6 +178,10 @@ pub fn extract_relations_from_text(content: &str) -> Vec<ExtractedRelation> {
         }
     }
     out
+}
+
+fn trim_relation_endpoint(raw: &str) -> &str {
+    raw.trim_matches(|ch: char| ch.is_whitespace() || ch == '"' || ch == '\'')
 }
 
 /// Insert a recent item into `working_memory` awaiting consolidation.
@@ -344,26 +350,34 @@ pub fn consolidate(
                 rel.predicate.as_str(),
                 "is" | "uses" | "targets" | "prefers" | "equals"
             ) {
-                let claim_key = format!("{}:{}", canonical_text(&rel.subject), rel.predicate);
-                let digest = hex::encode(Sha256::digest(episode.content.as_bytes()));
-                let outcome = BeliefLedger::observe_tx(
-                    &tx,
-                    BeliefObservation {
-                        scope_key: episode.scope_key.clone(),
-                        claim_key,
-                        stance: rel.object.clone(),
-                        evidence_digest: digest,
-                        episode_id: episode.id.clone(),
-                        authority: BeliefAuthority::User,
-                        is_correction: rel.is_correction,
-                        created_at_ms: Some(episode.created_at_ms),
-                    },
-                )?;
-                report.beliefs_recorded += 1;
-                if !outcome.contradicted_belief_ids.is_empty()
-                    || !outcome.superseded_belief_ids.is_empty()
+                let subject_key = canonical_text(&rel.subject);
+                let stance_key = canonical_text(&rel.object);
+                if !episode.scope_key.trim().is_empty()
+                    && !subject_key.is_empty()
+                    && !stance_key.is_empty()
                 {
-                    report.contradictions_detected += 1;
+                    let claim_key = format!("{subject_key}:{}", rel.predicate);
+                    let digest = hex::encode(Sha256::digest(episode.content.as_bytes()));
+                    let outcome = BeliefLedger::observe_tx(
+                        &tx,
+                        BeliefObservation {
+                            scope_key: episode.scope_key.clone(),
+                            claim_key,
+                            stance: rel.object.clone(),
+                            evidence_digest: digest,
+                            episode_id: episode.id.clone(),
+                            authority: BeliefAuthority::User,
+                            is_correction: rel.is_correction,
+                            created_at_ms: Some(episode.created_at_ms),
+                        },
+                    )?;
+                    report.beliefs_recorded = report.beliefs_recorded.saturating_add(1);
+                    if !outcome.contradicted_belief_ids.is_empty()
+                        || !outcome.superseded_belief_ids.is_empty()
+                    {
+                        report.contradictions_detected =
+                            report.contradictions_detected.saturating_add(1);
+                    }
                 }
             }
         }
