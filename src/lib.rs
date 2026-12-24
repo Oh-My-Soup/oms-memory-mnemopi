@@ -21,8 +21,13 @@ pub mod consolidate;
 pub mod db;
 pub mod recall;
 pub mod rewards;
+pub mod tools;
+pub mod uri;
 
-use std::path::Path;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 pub use beliefs::{
@@ -46,7 +51,7 @@ use oms_contracts::{
     ModuleIdentity, ModuleTransport, PromptContribution, PromptRegion, PublisherId,
     RetentionRecord, SessionId, StoreTrustRootId, TargetTriple, TrustClass,
 };
-use oms_sdk::{MemorySystem, SdkError};
+use oms_sdk::{MemorySystem, SdkError, Tool};
 pub use recall::{
     DEFAULT_MMR_LAMBDA, DEFAULT_NEAR_DUPLICATE_JACCARD, DEFAULT_TEMPORAL_DECAY_DAYS,
     GRAPH_VOICE_MAX_DEPTH, GRAPH_VOICE_MAX_FRONTIER, POLYPHONIC_RRF_K, PolyphonicVoice, RecallHit,
@@ -58,6 +63,22 @@ pub use rewards::{
     wilson_lower_bound, wilson_upper_bound,
 };
 use semver::Version;
+pub use tools::{
+    DEFAULT_RECALL_TOP_K, DEFAULT_REFLECT_TOP_K, DEFAULT_RETAIN_IMPORTANCE,
+    MAX_AUDIT_TRAIL_ENTRIES, MAX_CONTENT_BYTES, MAX_CONTEXT_BYTES, MAX_EVIDENCE_FILE_BYTES,
+    MAX_EVIDENCE_PATH_BYTES, MAX_EXTRACTED_RELATIONS, MAX_MEMORY_ENTRY_ID_LEN,
+    MAX_MEMORY_QUERY_BYTES, MAX_PREVIEW_BYTES, MAX_RECALL_TOP_K, MAX_REFLECT_BELIEFS,
+    MAX_REFLECT_TOP_K, MAX_REFLECT_TRIPLES, MAX_TAG_BYTES, MAX_TAGS, MAX_TOOL_OUTPUT_BYTES,
+    MEMORY_EDIT_TOOL_ID, MEMORY_RECALL_TOOL_ID, MEMORY_REFLECT_TOOL_ID, MEMORY_RETAIN_TOOL_ID,
+    MEMORY_STORE_HANDLE, MemoryAuditEntry, MemoryEditTool, MemoryEntryId, MemoryRecallTool,
+    MemoryReflectTool, MemoryRetainTool, MemoryScope, MemoryScopeFilter, ValidatedEvidence,
+    WORKSPACE_ROOT_HANDLE, mnemopi_tools,
+};
+pub use uri::{
+    DEFAULT_URI_LIMIT, MAX_MEMORY_URI_LEN, MAX_URI_LIMIT, MAX_URI_OUTPUT_BYTES, MEMORY_URI_SCHEME,
+    MemoryUri, MemoryUriEntry, MemoryUriResource, parse_memory_uri, resolve_memory_uri,
+    resolve_memory_uri_for_scope,
+};
 
 use crate::recall::recall_with_few_exchanges;
 
@@ -174,6 +195,15 @@ impl MnemopiMemorySystem {
     /// Borrow the underlying [`MnemopiStore`].
     pub fn store(&self) -> &MnemopiStore {
         &self.store
+    }
+
+    /// Build the suite of agent-callable [`oms_sdk::Tool`] wrappers backed by this memory system.
+    pub fn tools(
+        &self,
+        workspace_root: impl Into<PathBuf>,
+        default_scope: ExecutionContextScope,
+    ) -> Vec<Arc<dyn Tool>> {
+        mnemopi_tools(self.store.clone(), workspace_root, default_scope)
     }
 
     /// Stage an item in `working_memory` awaiting consolidation.
