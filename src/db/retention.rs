@@ -16,6 +16,7 @@ use super::{
     scope::scope_key,
     store::MnemopiStore,
 };
+use crate::beliefs::BeliefLedger;
 
 /// Extract clean human-readable text (and optional message role) from canonical
 /// exchange payload bytes (`CanonicalMessage` JSON, JSON object with `content`/`text`/`summary`,
@@ -355,18 +356,13 @@ fn remove_retained_tx(tx: &Transaction<'_>, keys: &[String]) -> Result<(), Mnemo
     // the whole table or scope, so one for each message would take seconds.
     let ids: Vec<String> = keys.iter().map(|key| episode_id(key)).collect();
     let ids_json = serde_json::to_string(&ids)?;
-    for table in [
-        "fts_episodes",
-        "facts",
-        "triples",
-        "belief_ledger",
-        "reward_ledger",
-    ] {
+    for table in ["fts_episodes", "facts", "triples", "reward_ledger"] {
         tx.execute(
             &format!("DELETE FROM {table} WHERE episode_id IN (SELECT value FROM json_each(?1))"),
             params![ids_json],
         )?;
     }
+    BeliefLedger::remove_episodes_tx(tx, None, &ids)?;
     let mut blobs_by_scope: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (key, id) in keys.iter().zip(&ids) {
         let blob: Option<(String, String)> = tx
@@ -485,5 +481,68 @@ mod tests {
                 .is_retained(&IdempotencyKey::new("ret:1").unwrap())
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn pruning_keeps_shared_belief_when_another_supporting_episode_survives() {
+        use crate::beliefs::{BeliefLedger, BeliefObservation, BeliefStatus, EpisodeBeliefStatus};
+
+        let store = MnemopiStore::open_in_memory().unwrap();
+        let scope = ExecutionContextScope::UserGlobal;
+        let skey = scope_key(&scope);
+
+        let ep_mysql = store
+            .insert_episode(NewEpisodeInput::new(&skey, "Production DB is MySQL"))
+            .unwrap();
+        let ep_pg = store
+            .insert_episode(NewEpisodeInput::new(&skey, "Production DB is PostgreSQL"))
+            .unwrap();
+        retain(&store, 1, &scope);
+        retain(&store, 2, &scope);
+        let pruned_ep_id = episode_id("ret:1");
+
+        let b1 = {
+            let mut conn = store.lock().unwrap();
+            let first = BeliefLedger::observe(
+                &mut conn,
+                BeliefObservation::new(&skey, "db:engine", "MySQL", &ep_mysql.id),
+            )
+            .unwrap()
+            .belief;
+            BeliefLedger::observe(
+                &mut conn,
+                BeliefObservation::new(&skey, "db:engine", "MySQL", &pruned_ep_id),
+            )
+            .unwrap();
+            BeliefLedger::observe(
+                &mut conn,
+                BeliefObservation::new(&skey, "db:engine", "PostgreSQL", &ep_pg.id),
+            )
+            .unwrap();
+            first
+        };
+
+        prune(&store, &scope, 1);
+
+        let conn = store.lock().unwrap();
+        let beliefs = BeliefLedger::list_beliefs(&conn, &skey).unwrap();
+        let kept_b1 = beliefs
+            .iter()
+            .find(|belief| belief.belief_id == b1.belief_id)
+            .expect("pruning ret:1 must preserve shared contradicted belief for ep_mysql");
+        assert_eq!(kept_b1.status, BeliefStatus::Contradicted);
+        assert_eq!(kept_b1.episode_id, ep_mysql.id);
+
+        let projected = BeliefLedger::project_episode_statuses(
+            &conn,
+            &skey,
+            &[ep_mysql.id.clone(), ep_pg.id.clone()],
+        )
+        .unwrap();
+        assert_eq!(
+            projected.get(&ep_mysql.id),
+            Some(&EpisodeBeliefStatus::Contradicted)
+        );
+        assert_eq!(projected.get(&ep_pg.id), Some(&EpisodeBeliefStatus::Active));
     }
 }

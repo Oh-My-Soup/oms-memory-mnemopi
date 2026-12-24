@@ -2,13 +2,15 @@
 //! (with deterministic fact/triple extraction and belief contradiction resolution),
 //! structured reflection synthesis, and memory editing (`Update | Forget | Invalidate`).
 
+use std::slice;
+
 use oms_contracts::{BlobRef, ContentDigest, PromptRegion};
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    beliefs::{BeliefAuthority, BeliefLedger, BeliefObservation, BeliefRecord, BeliefStatus},
+    beliefs::{BeliefAuthority, BeliefLedger, BeliefObservation, BeliefRecord},
     db::{
         DEFAULT_EMBEDDING_DIM, Episode, MnemopiError, NewEpisodeInput, TripleRecord,
         WorkingMemoryItem, canonical_text, decode_f32_blob, encode_binary_sign_vector,
@@ -456,15 +458,16 @@ pub fn edit_memory(
         }
         MemoryEditOp::Forget { episode_id } => {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let found = tx.execute(
-                "UPDATE episodic_memory SET forgotten = 1 WHERE id = ?1",
-                params![episode_id],
-            )?;
-            if found == 0 {
-                return Err(MnemopiError::NotFound(format!(
-                    "episode `{episode_id}` not found"
-                )));
-            }
+            let scope_key: String = tx
+                .query_row(
+                    "UPDATE episodic_memory SET forgotten = 1 WHERE id = ?1 RETURNING scope_key",
+                    params![episode_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    MnemopiError::NotFound(format!("episode `{episode_id}` not found"))
+                })?;
             tx.execute(
                 "DELETE FROM fts_episodes WHERE episode_id = ?1",
                 params![episode_id],
@@ -477,10 +480,7 @@ pub fn edit_memory(
                 "DELETE FROM triples WHERE episode_id = ?1",
                 params![episode_id],
             )?;
-            tx.execute(
-                "DELETE FROM belief_ledger WHERE episode_id = ?1",
-                params![episode_id],
-            )?;
+            BeliefLedger::remove_episodes_tx(&tx, Some(&scope_key), slice::from_ref(&episode_id))?;
             tx.commit()?;
 
             let updated = get_episode_conn(conn, &episode_id)?;
@@ -513,10 +513,7 @@ pub fn edit_memory(
                 "DELETE FROM fts_episodes WHERE episode_id = ?1",
                 params![episode_id],
             )?;
-            tx.execute(
-                "UPDATE belief_ledger SET status = ?1 WHERE episode_id = ?2 AND lower(status) = 'active'",
-                params![BeliefStatus::Superseded.as_str(), episode_id],
-            )?;
+            BeliefLedger::invalidate_episode_tx(&tx, &existing.scope_key, &episode_id)?;
             tx.commit()?;
 
             let updated = get_episode_conn(conn, &episode_id)?;
