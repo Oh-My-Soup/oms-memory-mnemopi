@@ -38,7 +38,7 @@ pub fn fts_voice(
     scope_key: &str,
     query: &str,
 ) -> Result<Vec<VoiceHit>, MnemopiError> {
-    let mut hits = fts_voice_excluding(conn, scope_key, query, None)?.hits;
+    let mut hits = fts_voice_excluding(conn, scope_key, query, None, true)?.hits;
     hits.truncate(VOICE_MAX_RESULTS);
     Ok(hits)
 }
@@ -63,6 +63,7 @@ pub(super) fn fts_voice_excluding(
     scope_key: &str,
     query: &str,
     exclude_session: Option<SessionId>,
+    include_exchanges: bool,
 ) -> Result<FtsMatches, MnemopiError> {
     let mut tokens = tokenize_words(query);
     // Common words match almost every exchange. A query of nothing else searches only the memories
@@ -114,7 +115,7 @@ pub(super) fn fts_voice_excluding(
             fts_query,
             scope_key,
             EXCHANGE_TIER,
-            has_content_words,
+            include_exchanges && has_content_words,
             excluded_id
         ],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
@@ -264,14 +265,23 @@ fn entity_matches_seed(entity: &str, seeds: &[String]) -> bool {
 }
 
 /// Voice 3: Bounded 2-hop entity triple graph traversal (`A -> B -> C`) over `triples`.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "depth is at most GRAPH_VOICE_MAX_DEPTH (2)"
-)]
 pub fn graph_voice(
     conn: &Connection,
     scope_key: &str,
     query: &str,
+) -> Result<Vec<VoiceHit>, MnemopiError> {
+    graph_voice_with_exchanges(conn, scope_key, query, true)
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "depth is at most GRAPH_VOICE_MAX_DEPTH (2)"
+)]
+pub(super) fn graph_voice_with_exchanges(
+    conn: &Connection,
+    scope_key: &str,
+    query: &str,
+    include_exchanges: bool,
 ) -> Result<Vec<VoiceHit>, MnemopiError> {
     let seeds = query_seed_terms(query);
     if seeds.is_empty() {
@@ -285,17 +295,21 @@ pub fn graph_voice(
          WHERE t.scope_key = ?1
            AND e.scope_key = ?1
            AND e.forgotten = 0
-           AND e.invalidated = 0",
+           AND e.invalidated = 0
+           AND (?2 OR e.tier != ?3)",
     )?;
     let all_triples: Vec<(String, String, String, f64)> = stmt
-        .query_map(params![scope_key], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                canonical_text(&row.get::<_, String>(1)?),
-                canonical_text(&row.get::<_, String>(2)?),
-                row.get::<_, f64>(3)?,
-            ))
-        })?
+        .query_map(
+            params![scope_key, include_exchanges, EXCHANGE_TIER],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    canonical_text(&row.get::<_, String>(1)?),
+                    canonical_text(&row.get::<_, String>(2)?),
+                    row.get::<_, f64>(3)?,
+                ))
+            },
+        )?
         .collect::<Result<Vec<_>, _>>()?;
 
     if all_triples.is_empty() {
@@ -400,6 +414,15 @@ pub fn fact_voice(
     scope_key: &str,
     query: &str,
 ) -> Result<Vec<VoiceHit>, MnemopiError> {
+    fact_voice_with_exchanges(conn, scope_key, query, true)
+}
+
+pub(super) fn fact_voice_with_exchanges(
+    conn: &Connection,
+    scope_key: &str,
+    query: &str,
+    include_exchanges: bool,
+) -> Result<Vec<VoiceHit>, MnemopiError> {
     let seeds = query_seed_terms(query);
     if seeds.is_empty() {
         return Ok(Vec::new());
@@ -412,17 +435,21 @@ pub fn fact_voice(
          WHERE f.scope_key = ?1
            AND e.scope_key = ?1
            AND e.forgotten = 0
-           AND e.invalidated = 0",
+           AND e.invalidated = 0
+           AND (?2 OR e.tier != ?3)",
     )?;
-    let rows = stmt.query_map(params![scope_key], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, f64>(4)?,
-        ))
-    })?;
+    let rows = stmt.query_map(
+        params![scope_key, include_exchanges, EXCHANGE_TIER],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, f64>(4)?,
+            ))
+        },
+    )?;
 
     let mut by_episode: BTreeMap<String, f64> = BTreeMap::new();
     for row in rows {

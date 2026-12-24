@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     db::{MnemopiStore, now_unix_ms},
-    recall::{DEFAULT_TEMPORAL_DECAY_DAYS, RecallHit, RecallOptions, polyphonic_recall},
+    recall::{DEFAULT_TEMPORAL_DECAY_DAYS, RecallHit, RecallOptions, recall_with_few_exchanges},
 };
 
 /// Canonical tool identifier advertised by [`MemoryRecallTool`].
@@ -267,7 +267,7 @@ impl Tool for MemoryRecallTool {
 
         let store = self.store.clone();
         let default_scope = self.default_scope.clone();
-        run_blocking_tool(ctx.cancel, move || {
+        run_blocking_tool(ctx.cancel, move |cancel| {
             let now_ms = now_unix_ms();
             let cutoff_ms = max_age_ms.map(|age| now_ms.saturating_sub(age));
             let has_post_filters =
@@ -291,7 +291,12 @@ impl Tool for MemoryRecallTool {
             {
                 let mut conn = store.lock().map_err(SdkError::from)?;
                 for (logical_scope, skey) in targets {
-                    let hits = polyphonic_recall(&mut conn, &skey, &query, &options)
+                    if cancel.is_cancelled() {
+                        return Err(SdkError::Cancelled(
+                            "memory_recall cancelled during execution".to_owned(),
+                        ));
+                    }
+                    let hits = recall_with_few_exchanges(&mut conn, &skey, &query, &options, 0)
                         .map_err(SdkError::from)?;
                     for hit in hits {
                         if let Some(min_imp) = min_salience {
@@ -317,6 +322,11 @@ impl Tool for MemoryRecallTool {
                         });
                     }
                 }
+            }
+            if cancel.is_cancelled() {
+                return Err(SdkError::Cancelled(
+                    "memory_recall cancelled during execution".to_owned(),
+                ));
             }
 
             merged.sort_by(|lhs, rhs| {
@@ -364,10 +374,9 @@ impl Tool for MemoryRecallTool {
 
             let mut details_hits = Vec::with_capacity(merged.len());
             for item in &merged {
-                let uri = MemoryEntryId::new(item.hit.episode.id.clone()).map_or_else(
-                    |_| format!("memory://entry/{}", item.hit.episode.id),
-                    |id| id.memory_uri(),
-                );
+                let entry_id =
+                    MemoryEntryId::new(item.hit.episode.id.clone()).map_err(SdkError::from)?;
+                let uri = entry_id.memory_uri();
                 let (preview, clipped) =
                     truncate_utf8_bytes(&item.hit.episode.content, MAX_PREVIEW_BYTES, "…");
                 let tag_suffix = if item.tags.is_empty() {

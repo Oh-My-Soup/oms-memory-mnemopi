@@ -14,7 +14,10 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 pub use self::voices::{fact_voice, fts_voice, graph_voice, temporal_voice, vector_voice};
-use self::voices::{fts_voice_excluding, temporal_voice_among, vector_voice_among};
+use self::voices::{
+    fact_voice_with_exchanges, fts_voice_excluding, graph_voice_with_exchanges,
+    temporal_voice_among, vector_voice_among,
+};
 use crate::{
     beliefs::{BeliefLedger, EpisodeBeliefStatus},
     db::{
@@ -396,8 +399,15 @@ pub(crate) fn recall_with_few_exchanges(
         return Ok(Vec::new());
     }
     let now_ms = options.now_ms.unwrap_or_else(now_unix_ms);
+    let include_exchanges = max_exchanges > 0;
 
-    let matches = fts_voice_excluding(conn, scope_key, query, options.exclude_session)?;
+    let matches = fts_voice_excluding(
+        conn,
+        scope_key,
+        query,
+        options.exclude_session,
+        include_exchanges,
+    )?;
     // A scope has many retained exchanges. Recency or a loose vector match alone would add
     // unrelated talk to every prompt, so one of the words has to match. The others are left out
     // here already. Memories that were stored on purpose need no matching word, and exchanges do
@@ -410,8 +420,8 @@ pub(crate) fn recall_with_few_exchanges(
         options.min_vector_cosine,
         Some(&matches.exchange_ids),
     )?;
-    let v_graph = graph_voice(conn, scope_key, query)?;
-    let v_fact = fact_voice(conn, scope_key, query)?;
+    let v_graph = graph_voice_with_exchanges(conn, scope_key, query, include_exchanges)?;
+    let v_fact = fact_voice_with_exchanges(conn, scope_key, query, include_exchanges)?;
     let v_temporal = temporal_voice_among(
         conn,
         scope_key,
@@ -445,7 +455,9 @@ pub(crate) fn recall_with_few_exchanges(
             continue;
         }
         // Facts and triples can belong to a retained exchange too.
-        if episode.tier == EXCHANGE_TIER && !voice_scores.contains_key(&PolyphonicVoice::Fts) {
+        if episode.tier == EXCHANGE_TIER
+            && (!include_exchanges || !voice_scores.contains_key(&PolyphonicVoice::Fts))
+        {
             continue;
         }
 

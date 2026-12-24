@@ -2,23 +2,27 @@
 //! (with deterministic fact/triple extraction and belief contradiction resolution),
 //! structured reflection synthesis, and memory editing (`Update | Forget | Invalidate`).
 
-use std::slice;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    slice,
+};
 
 use oms_contracts::{BlobRef, ContentDigest, PromptRegion};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
     beliefs::{BeliefAuthority, BeliefLedger, BeliefObservation, BeliefRecord},
     db::{
-        DEFAULT_EMBEDDING_DIM, Episode, MnemopiError, NewEpisodeInput, TripleRecord,
+        DEFAULT_EMBEDDING_DIM, EXCHANGE_TIER, Episode, MnemopiError, NewEpisodeInput, TripleRecord,
         WorkingMemoryItem, canonical_text, decode_f32_blob, encode_binary_sign_vector,
         encode_f32_blob, get_episode_conn, hash_ngram_embed, insert_episode_tx, insert_fact_conn,
         insert_triple_conn, normalize_vector, now_unix_ms, region_from_db, region_to_db,
         sanitize_finite_f64, sanitize_memory_placement, u64_to_i64,
     },
-    recall::{RecallHit, RecallOptions, polyphonic_recall},
+    recall::{RecallHit, RecallOptions, recall_with_few_exchanges},
+    tools::MAX_EXTRACTED_RELATIONS,
 };
 
 /// Input for staging a working-memory item awaiting consolidation.
@@ -388,6 +392,213 @@ pub fn consolidate(
     Ok(report)
 }
 
+/// Synchronize derived `facts` and `triples` for `episode_id` after its content changes.
+///
+/// Deletes stale extracted relations from the overwritten content, preserves any explicit active
+/// belief fact/triple anchored by `metadata["belief_claim_key"]` so `facts`/`triples` stay
+/// aligned with `belief_ledger`, and re-extracts relations from `new_content` (capped at
+/// `max_extracted`). When `index_active` is `false`, old derived rows are purged without
+/// re-indexing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "transactional relation reindex helper mirrors episode fields and explicit bounds"
+)]
+pub(crate) fn reindex_episode_relations_tx(
+    tx: &Transaction<'_>,
+    scope_key: &str,
+    episode_id: &str,
+    new_content: &str,
+    metadata: &serde_json::Value,
+    timestamp_ms: u64,
+    max_extracted: usize,
+    index_active: bool,
+) -> Result<(), MnemopiError> {
+    let mut preserved_beliefs: Vec<(String, String, String, f64, f64)> = Vec::new();
+    if index_active {
+        if let Some(raw_claim_key) = metadata
+            .get("belief_claim_key")
+            .and_then(serde_json::Value::as_str)
+        {
+            let claim_key = canonical_text(raw_claim_key);
+            if !claim_key.is_empty() {
+                let active_stances: BTreeSet<String> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT stance
+                         FROM belief_ledger
+                         WHERE scope_key = ?1
+                           AND claim_key = ?2
+                           AND lower(status) = 'active'
+                           AND (
+                               episode_id = ?3
+                               OR (
+                                   supporting_episodes_json != '[]'
+                                   AND json_valid(supporting_episodes_json)
+                                   AND json_type(supporting_episodes_json) = 'array'
+                                   AND EXISTS (
+                                       SELECT 1
+                                       FROM json_each(supporting_episodes_json)
+                                       WHERE value = ?3
+                                   )
+                               )
+                           )",
+                    )?;
+                    let rows = stmt
+                        .query_map(params![scope_key, claim_key, episode_id], |row| {
+                            row.get::<_, String>(0)
+                        })?;
+                    let mut stances = BTreeSet::new();
+                    for row in rows {
+                        stances.insert(canonical_text(&row?));
+                    }
+                    stances
+                };
+
+                if !active_stances.is_empty() {
+                    let existing_facts: Vec<(String, String, String, f64)> = {
+                        let mut stmt = tx.prepare(
+                            "SELECT subject, predicate, object, confidence
+                             FROM facts
+                             WHERE episode_id = ?1
+                             ORDER BY id ASC",
+                        )?;
+                        let rows = stmt.query_map(params![episode_id], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, f64>(3)?,
+                            ))
+                        })?;
+                        rows.collect::<Result<Vec<_>, _>>()?
+                    };
+
+                    let triple_weights: BTreeMap<(String, String, String), f64> = {
+                        let mut stmt = tx.prepare(
+                            "SELECT subject, predicate, object, weight
+                             FROM triples
+                             WHERE episode_id = ?1
+                             ORDER BY id ASC",
+                        )?;
+                        let rows = stmt.query_map(params![episode_id], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, f64>(3)?,
+                            ))
+                        })?;
+                        let mut weights = BTreeMap::new();
+                        for row in rows {
+                            let (subj, pred, obj, weight) = row?;
+                            weights
+                                .entry((
+                                    canonical_text(&subj),
+                                    canonical_text(&pred),
+                                    canonical_text(&obj),
+                                ))
+                                .or_insert(weight);
+                        }
+                        weights
+                    };
+
+                    let mut seen_keys = BTreeSet::new();
+                    for (subj, pred, obj, confidence) in existing_facts {
+                        let subj_key = canonical_text(&subj);
+                        let pred_key = canonical_text(&pred);
+                        let obj_key = canonical_text(&obj);
+                        let fact_claim = format!("{subj_key}:{pred_key}");
+                        if fact_claim == claim_key && active_stances.contains(&obj_key) {
+                            let key = (subj_key, pred_key, obj_key);
+                            if seen_keys.insert(key.clone()) {
+                                let weight = triple_weights.get(&key).copied().unwrap_or(1.0);
+                                preserved_beliefs.push((subj, pred, obj, confidence, weight));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    tx.execute(
+        "DELETE FROM facts WHERE episode_id = ?1",
+        params![episode_id],
+    )?;
+    tx.execute(
+        "DELETE FROM triples WHERE episode_id = ?1",
+        params![episode_id],
+    )?;
+
+    if !index_active {
+        return Ok(());
+    }
+
+    let mut inserted_keys = BTreeSet::new();
+    for (subj, pred, obj, confidence, weight) in preserved_beliefs {
+        inserted_keys.insert((
+            canonical_text(&subj),
+            canonical_text(&pred),
+            canonical_text(&obj),
+        ));
+        insert_fact_conn(
+            tx,
+            scope_key,
+            episode_id,
+            &subj,
+            &pred,
+            &obj,
+            confidence,
+            timestamp_ms,
+        )?;
+        insert_triple_conn(
+            tx,
+            scope_key,
+            episode_id,
+            &subj,
+            &pred,
+            &obj,
+            weight,
+            timestamp_ms,
+        )?;
+    }
+
+    for rel in extract_relations_from_text(new_content)
+        .into_iter()
+        .take(max_extracted)
+    {
+        let key = (
+            canonical_text(&rel.subject),
+            canonical_text(&rel.predicate),
+            canonical_text(&rel.object),
+        );
+        if !inserted_keys.insert(key) {
+            continue;
+        }
+        insert_fact_conn(
+            tx,
+            scope_key,
+            episode_id,
+            &rel.subject,
+            &rel.predicate,
+            &rel.object,
+            0.85,
+            timestamp_ms,
+        )?;
+        insert_triple_conn(
+            tx,
+            scope_key,
+            episode_id,
+            &rel.subject,
+            &rel.predicate,
+            &rel.object,
+            1.0,
+            timestamp_ms,
+        )?;
+    }
+
+    Ok(())
+}
+
 /// Apply an explicit memory edit mutation (`Update`, `Forget`, or `Invalidate`).
 pub fn edit_memory(
     conn: &mut Connection,
@@ -413,7 +624,8 @@ pub fn edit_memory(
             let bin_vec = encode_binary_sign_vector(&emb);
             let new_digest = ContentDigest::sha256_of(new_content.as_bytes());
             let new_blob_ref = BlobRef::new(format!("blob:sha256:{}", new_digest.as_hex()))?;
-            let now_i64 = u64_to_i64(now_unix_ms(), "last_accessed_ms")?;
+            let now_ms = now_unix_ms();
+            let now_i64 = u64_to_i64(now_ms, "last_accessed_ms")?;
 
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let existing = get_episode_conn(&tx, &episode_id)?.ok_or_else(|| {
@@ -459,6 +671,18 @@ pub fn edit_memory(
                 tx.execute(
                     "INSERT INTO fts_episodes (episode_id, content) VALUES (?1, ?2)",
                     params![episode_id, new_content],
+                )?;
+            }
+            if new_content != existing.content {
+                reindex_episode_relations_tx(
+                    &tx,
+                    &existing.scope_key,
+                    &episode_id,
+                    &new_content,
+                    &existing.metadata,
+                    now_ms,
+                    MAX_EXTRACTED_RELATIONS,
+                    !existing.forgotten && !existing.invalidated,
                 )?;
             }
             tx.commit()?;
@@ -527,6 +751,14 @@ pub fn edit_memory(
                 "DELETE FROM fts_episodes WHERE episode_id = ?1",
                 params![episode_id],
             )?;
+            tx.execute(
+                "DELETE FROM facts WHERE episode_id = ?1",
+                params![episode_id],
+            )?;
+            tx.execute(
+                "DELETE FROM triples WHERE episode_id = ?1",
+                params![episode_id],
+            )?;
             BeliefLedger::invalidate_episode_tx(&tx, &existing.scope_key, &episode_id)?;
             tx.commit()?;
 
@@ -547,29 +779,52 @@ pub fn reflect(
     query: &str,
     options: &RecallOptions,
 ) -> Result<ReflectionSummary, MnemopiError> {
-    let episodes = polyphonic_recall(conn, scope_key, query, options)?;
+    reflect_with_max_exchanges(conn, scope_key, query, options, usize::MAX)
+}
+
+/// Synthesize a structured reflection while capping retained exchange rows at `max_exchanges`
+/// (`0` excludes `tier = 'exchange'` rows from both recalled episodes and triples).
+pub(crate) fn reflect_with_max_exchanges(
+    conn: &mut Connection,
+    scope_key: &str,
+    query: &str,
+    options: &RecallOptions,
+    max_exchanges: usize,
+) -> Result<ReflectionSummary, MnemopiError> {
+    let include_exchanges = max_exchanges > 0;
+    let episodes = recall_with_few_exchanges(conn, scope_key, query, options, max_exchanges)?;
     let active_beliefs = BeliefLedger::list_active_beliefs(conn, scope_key)?;
 
-    let ep_ids: std::collections::BTreeSet<&str> =
-        episodes.iter().map(|hit| hit.episode.id.as_str()).collect();
+    let ep_ids: BTreeSet<&str> = episodes.iter().map(|hit| hit.episode.id.as_str()).collect();
     let mut triples = Vec::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT id, scope_key, episode_id, subject, predicate, object, weight, created_at_ms
-             FROM triples WHERE scope_key = ?1 ORDER BY id ASC",
+            "SELECT t.id, t.scope_key, t.episode_id, t.subject, t.predicate, t.object,
+                    t.weight, t.created_at_ms
+             FROM triples t
+             JOIN episodic_memory e ON e.id = t.episode_id
+             WHERE t.scope_key = ?1
+               AND e.scope_key = ?1
+               AND e.forgotten = 0
+               AND e.invalidated = 0
+               AND (?2 OR e.tier != ?3)
+             ORDER BY t.id ASC",
         )?;
-        let rows = stmt.query_map(params![scope_key], |row| {
-            Ok(TripleRecord {
-                id: row.get(0)?,
-                scope_key: row.get(1)?,
-                episode_id: row.get(2)?,
-                subject: row.get(3)?,
-                predicate: row.get(4)?,
-                object: row.get(5)?,
-                weight: row.get(6)?,
-                created_at_ms: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![scope_key, include_exchanges, EXCHANGE_TIER],
+            |row| {
+                Ok(TripleRecord {
+                    id: row.get(0)?,
+                    scope_key: row.get(1)?,
+                    episode_id: row.get(2)?,
+                    subject: row.get(3)?,
+                    predicate: row.get(4)?,
+                    object: row.get(5)?,
+                    weight: row.get(6)?,
+                    created_at_ms: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+                })
+            },
+        )?;
         for row in rows {
             let triple = row?;
             if ep_ids.is_empty() || ep_ids.contains(triple.episode_id.as_str()) {

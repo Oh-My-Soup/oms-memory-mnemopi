@@ -1,13 +1,21 @@
 //! Workspace-confined `evidence_path` validation and SHA-256 hashing for `memory_retain`.
 //!
-//! Enforces lexical confinement (`RelativeResourcePath`, `check_path_text`), symlink escape
-//! rejection (`WorkspaceBoundary`), race-resistant no-follow opening (`ConfinedRoot`),
-//! sensitive-filename filtering, UTF-8 text checks, and a strict 1 MiB byte bound (`CS-37`).
+//! Enforces lexical confinement (`RelativeResourcePath`, `check_path_text`,
+//! `validate_relative_path`, `is_portable_name`), reserved VCS/OMS metadata rejection,
+//! Unicode/HFS+-normalized sensitive-filename filtering (`name_key`), symlink escape
+//! rejection (`WorkspaceBoundary` with sanitized error hygiene), race-resistant no-follow
+//! opening (`ConfinedRoot`), UTF-8 text and private-key checks, and a strict 1 MiB byte
+//! bound (`CS-37`).
 
 use std::path::Path;
 
 use oms_contracts::{ContentDigest, RelativeResourcePath};
-use oms_platform_fs_safe::{ConfinedRoot, WorkspaceBoundary, check_path_text, slash_text};
+use oms_platform_fs_safe::{
+    ConfinedRoot, FsSafeError, WorkspaceBoundary, WorkspacePathError, check_path_text,
+    is_reserved_metadata_component,
+    names::{is_portable_name, name_key},
+    slash_text, validate_relative_path,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::db::MnemopiError;
@@ -56,52 +64,106 @@ const SENSITIVE_TOKENS: &[&str] = &[
     "service_account",
 ];
 
-/// Windows reserved DOS device base names rejected cross-platform for portability.
-const RESERVED_DEVICE_NAMES: &[&str] = &[
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
-];
-
 fn is_sensitive_segment(segment: &str) -> bool {
-    let lower = segment.to_ascii_lowercase();
-    if lower == ".env" || lower.starts_with(".env.") {
+    let key = name_key(segment);
+    if key == ".env" || key.starts_with(".env.") {
         return true;
     }
-    if SENSITIVE_EXACT_NAMES.contains(&lower.as_str()) {
+    if SENSITIVE_EXACT_NAMES.contains(&key.as_str()) {
         return true;
     }
-    if let Some((_, ext)) = lower.rsplit_once('.') {
+    if let Some((_, ext)) = key.rsplit_once('.') {
         if SENSITIVE_EXTENSIONS.contains(&ext) {
             return true;
         }
     }
-    let stem = lower.split('.').next().unwrap_or("");
-    if RESERVED_DEVICE_NAMES.contains(&stem) {
-        return true;
-    }
-    if lower.contains("client_secret")
-        || lower.contains("client-secret")
-        || lower.contains("service_account")
-        || lower.contains("service-account")
+    if key.contains("client_secret")
+        || key.contains("client-secret")
+        || key.contains("service_account")
+        || key.contains("service-account")
     {
         return true;
     }
-    lower
-        .split(['.', '_', '-'])
+    key.split(['.', '_', '-'])
         .any(|token| SENSITIVE_TOKENS.contains(&token))
+}
+
+fn contains_private_key_material(text: &str) -> bool {
+    text.contains("PRIVATE KEY-----")
+        || text.contains("PRIVATE KEY BLOCK-----")
+        || text.contains("PuTTY-User-Key-File-")
+        || text.contains("AGE-SECRET-KEY-1")
+}
+
+/// Convert [`WorkspacePathError`] into a safe model-facing [`MnemopiError`] without ever
+/// exposing host-absolute paths or canonical out-of-workspace symlink target paths.
+fn sanitize_workspace_path_error(error: &WorkspacePathError) -> MnemopiError {
+    let message = match error {
+        WorkspacePathError::RootNotAbsolute { .. } => {
+            "workspace root is not a valid absolute directory"
+        }
+        WorkspacePathError::Empty => "evidence_path must not be empty",
+        WorkspacePathError::ForbiddenCharacter => "evidence_path contains forbidden characters",
+        WorkspacePathError::HomeDirectory => {
+            "evidence_path must not reference home-directory paths"
+        }
+        WorkspacePathError::ParentTraversal => {
+            "evidence_path must not contain parent directory traversal"
+        }
+        WorkspacePathError::UnsupportedPrefix { .. } => {
+            "evidence_path must be a workspace-relative path"
+        }
+        WorkspacePathError::ForbiddenName { .. } => {
+            "evidence_path contains non-portable filename segment"
+        }
+        WorkspacePathError::OutsideRoot { .. } => "evidence_path resolves outside workspace root",
+        WorkspacePathError::SymlinkEscape { .. } => {
+            "evidence_path violates workspace confinement: symlink escapes workspace root"
+        }
+        WorkspacePathError::Unresolvable {
+            is_symlink: true, ..
+        } => "evidence_path violates workspace confinement: dangling or unresolvable symlink",
+        WorkspacePathError::Unresolvable {
+            is_symlink: false, ..
+        } => "evidence_path could not be resolved inside workspace root",
+        WorkspacePathError::Inspection { .. } => {
+            "evidence_path metadata could not be inspected inside workspace root"
+        }
+    };
+    MnemopiError::InvalidArgument(message.to_owned())
+}
+
+/// Convert [`FsSafeError`] from [`ConfinedRoot::read_file_bounded`] into a safe model-facing
+/// [`MnemopiError`] without exposing host-absolute filesystem paths.
+fn sanitize_confined_read_error(error: &FsSafeError) -> MnemopiError {
+    let message = match error {
+        FsSafeError::SymlinkBlocked { .. } => {
+            "evidence_path must not reference or traverse a symlink"
+        }
+        FsSafeError::PathEscape { .. } => "evidence_path escapes confined workspace root",
+        FsSafeError::NotARegularFile { .. } => {
+            "evidence_path must name a regular file inside the workspace"
+        }
+        FsSafeError::NotFound { .. } => "evidence_path file not found inside the workspace",
+        FsSafeError::PermissionDenied { .. } => {
+            "evidence_path could not be read due to filesystem permissions"
+        }
+        _ => "evidence_path must name an existing, non-symlink workspace text file <= 1 MiB",
+    };
+    MnemopiError::InvalidArgument(message.to_owned())
 }
 
 /// Lexically validate an `evidence_path` without performing any filesystem I/O.
 ///
 /// Rejects empty paths, oversized paths, control characters, backslashes, home paths (`~`),
-/// absolute paths, drive prefixes, `..` traversal, `.` segments, sensitive filenames, and
-/// Windows reserved device names.
+/// absolute paths, drive prefixes, `..` traversal, `.` segments, excessive path depth (`> 64`),
+/// Windows reserved device names (`CON`, `CONIN$`, `CONOUT$`, `COM1`..`COM9`, `COM¹`..`COM³`,
+/// etc.), non-portable segments, reserved VCS/OMS metadata components (`.git`, `.oms`, `.oms-*`),
+/// and sensitive filenames across case/Unicode/HFS+ spellings.
 pub(crate) fn validate_evidence_path_lexical(
     raw: &str,
 ) -> Result<RelativeResourcePath, MnemopiError> {
-    let trimmed = check_path_text(raw).map_err(|error| {
-        MnemopiError::InvalidArgument(format!("invalid evidence_path: {error}"))
-    })?;
+    let trimmed = check_path_text(raw).map_err(|error| sanitize_workspace_path_error(&error))?;
     if trimmed.len() > MAX_EVIDENCE_PATH_BYTES {
         return Err(MnemopiError::InvalidArgument(format!(
             "evidence_path length {} exceeds maximum {MAX_EVIDENCE_PATH_BYTES} bytes",
@@ -128,10 +190,18 @@ pub(crate) fn validate_evidence_path_lexical(
             "evidence_path must name a file inside the workspace".to_owned(),
         ));
     }
-    for segment in rel_path.segments() {
-        if segment.ends_with(['.', ' ']) || segment.contains(':') {
+    let segments = validate_relative_path(rel_path.as_str()).map_err(|error| {
+        MnemopiError::InvalidArgument(format!("invalid evidence_path: {error}"))
+    })?;
+    for segment in &segments {
+        if !is_portable_name(segment) {
             return Err(MnemopiError::InvalidArgument(
                 "evidence_path contains non-portable filename segment".to_owned(),
+            ));
+        }
+        if is_reserved_metadata_component(segment) {
+            return Err(MnemopiError::InvalidArgument(
+                "evidence_path must not reference reserved VCS or OMS metadata paths".to_owned(),
             ));
         }
         if is_sensitive_segment(segment) {
@@ -152,18 +222,11 @@ pub(crate) fn validate_and_hash_evidence_path(
 ) -> Result<ValidatedEvidence, MnemopiError> {
     let rel_path = validate_evidence_path_lexical(raw_path)?;
 
-    let boundary = WorkspaceBoundary::new(workspace_root).map_err(|error| {
-        MnemopiError::InvalidArgument(format!(
-            "workspace root is not a valid absolute directory: {error}"
-        ))
-    })?;
+    let boundary = WorkspaceBoundary::new(workspace_root)
+        .map_err(|error| sanitize_workspace_path_error(&error))?;
     let contained = boundary
         .resolve(Path::new(rel_path.as_str()))
-        .map_err(|error| {
-            MnemopiError::InvalidArgument(format!(
-                "evidence_path violates workspace confinement: {error}"
-            ))
-        })?;
+        .map_err(|error| sanitize_workspace_path_error(&error))?;
     let resolved_rel = slash_text(&contained.relative).ok_or_else(|| {
         MnemopiError::InvalidArgument("evidence_path is not valid UTF-8".to_owned())
     })?;
@@ -174,18 +237,14 @@ pub(crate) fn validate_and_hash_evidence_path(
     let canonical_root = boundary.canonical_root().ok_or_else(|| {
         MnemopiError::InvalidArgument("workspace root directory does not exist".to_owned())
     })?;
-    let confined = ConfinedRoot::open(&canonical_root).map_err(|error| {
-        MnemopiError::InvalidArgument(format!(
-            "failed opening confined workspace root for evidence_path: {error}"
-        ))
+    let confined = ConfinedRoot::open(&canonical_root).map_err(|_| {
+        MnemopiError::InvalidArgument(
+            "failed opening confined workspace root for evidence_path".to_owned(),
+        )
     })?;
     let bounded_read = confined
         .read_file_bounded(canonical_rel.as_str(), MAX_EVIDENCE_FILE_BYTES)
-        .map_err(|error| {
-            MnemopiError::InvalidArgument(format!(
-                "evidence_path must name an existing, non-symlink workspace text file <= 1 MiB: {error}"
-            ))
-        })?;
+        .map_err(|error| sanitize_confined_read_error(&error))?;
     if bounded_read.truncated {
         return Err(MnemopiError::InvalidArgument(format!(
             "evidence_path file size {} exceeds maximum {MAX_EVIDENCE_FILE_BYTES} bytes",
@@ -206,7 +265,7 @@ pub(crate) fn validate_and_hash_evidence_path(
             "evidence_path must be plain UTF-8 text without control bytes".to_owned(),
         ));
     }
-    if text.contains("PRIVATE KEY-----") {
+    if contains_private_key_material(text) {
         return Err(MnemopiError::InvalidArgument(
             "evidence_path must not contain private key material".to_owned(),
         ));

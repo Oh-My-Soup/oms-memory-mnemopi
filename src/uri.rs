@@ -10,8 +10,11 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    db::{Episode, MnemopiError, MnemopiStore, get_episode_conn, map_episode_row, scope_key},
-    recall::{RecallOptions, polyphonic_recall},
+    db::{
+        EXCHANGE_TIER, Episode, MnemopiError, MnemopiStore, get_episode_conn, map_episode_row,
+        scope_key,
+    },
+    recall::{RecallOptions, recall_with_few_exchanges},
     tools::{
         MAX_MEMORY_QUERY_BYTES, MAX_PREVIEW_BYTES, MemoryEntryId, MemoryScope, MemoryScopeFilter,
         truncate_utf8_bytes,
@@ -460,7 +463,7 @@ fn resolve_memory_uri_inner(
                 let conn = store.lock()?;
                 get_episode_conn(&conn, id.as_str())?
             }
-            .filter(|ep| !ep.forgotten)
+            .filter(|ep| !ep.forgotten && ep.tier != EXCHANGE_TIER)
             .filter(|ep| match project_scope {
                 Some(scope) => ep.scope_key == scope_key(scope) || ep.scope_key == global_key,
                 None => true,
@@ -503,12 +506,16 @@ fn resolve_memory_uri_inner(
                                     forgotten, invalidated, placement, content_digest, blob_ref,
                                     metadata_json
                              FROM episodic_memory
-                             WHERE scope_key = ?1 AND forgotten = 0 AND invalidated = 0
+                             WHERE scope_key = ?1
+                               AND tier != ?2
+                               AND forgotten = 0 AND invalidated = 0
                              ORDER BY created_at_ms DESC, id ASC
-                             LIMIT ?2",
+                             LIMIT ?3",
                         )?;
-                        let rows =
-                            stmt.query_map(params![global_key, limit_i64], map_episode_row)?;
+                        let rows = stmt.query_map(
+                            params![global_key, EXCHANGE_TIER, limit_i64],
+                            map_episode_row,
+                        )?;
                         rows.collect::<Result<Vec<_>, _>>()?
                     }
                     (MemoryScope::Project, Some(ps)) => {
@@ -519,11 +526,16 @@ fn resolve_memory_uri_inner(
                                     forgotten, invalidated, placement, content_digest, blob_ref,
                                     metadata_json
                              FROM episodic_memory
-                             WHERE scope_key = ?1 AND forgotten = 0 AND invalidated = 0
+                             WHERE scope_key = ?1
+                               AND tier != ?2
+                               AND forgotten = 0 AND invalidated = 0
                              ORDER BY created_at_ms DESC, id ASC
-                             LIMIT ?2",
+                             LIMIT ?3",
                         )?;
-                        let rows = stmt.query_map(params![proj_key, limit_i64], map_episode_row)?;
+                        let rows = stmt.query_map(
+                            params![proj_key, EXCHANGE_TIER, limit_i64],
+                            map_episode_row,
+                        )?;
                         rows.collect::<Result<Vec<_>, _>>()?
                     }
                     (MemoryScope::Project, None) => {
@@ -534,11 +546,13 @@ fn resolve_memory_uri_inner(
                                     metadata_json
                              FROM episodic_memory
                              WHERE (scope_key = 'project' OR scope_key LIKE 'project:%')
+                               AND tier != ?1
                                AND forgotten = 0 AND invalidated = 0
                              ORDER BY created_at_ms DESC, id ASC
-                             LIMIT ?1",
+                             LIMIT ?2",
                         )?;
-                        let rows = stmt.query_map(params![limit_i64], map_episode_row)?;
+                        let rows =
+                            stmt.query_map(params![EXCHANGE_TIER, limit_i64], map_episode_row)?;
                         rows.collect::<Result<Vec<_>, _>>()?
                     }
                 }
@@ -592,30 +606,43 @@ fn resolve_memory_uri_inner(
                         "SELECT DISTINCT scope_key
                          FROM episodic_memory
                          WHERE (scope_key = 'project' OR scope_key LIKE 'project:%')
+                           AND tier != ?1
                            AND forgotten = 0 AND invalidated = 0
                          ORDER BY scope_key ASC
-                         LIMIT ?1",
+                         LIMIT ?2",
                     )?;
-                    let rows = stmt.query_map(params![cap], |row| row.get::<_, String>(0))?;
+                    let rows =
+                        stmt.query_map(params![EXCHANGE_TIER, cap], |row| row.get::<_, String>(0))?;
                     rows.collect::<Result<Vec<_>, _>>()?
                 }
                 (MemoryScopeFilter::Both, None) => {
-                    let cap = i64::try_from(MAX_SCOPES_PER_UNSCOPED_SEARCH).unwrap_or(32);
+                    let project_cap =
+                        i64::try_from(MAX_SCOPES_PER_UNSCOPED_SEARCH.saturating_sub(1))
+                            .unwrap_or(31);
                     let mut stmt = conn.prepare(
                         "SELECT DISTINCT scope_key
                          FROM episodic_memory
-                         WHERE forgotten = 0 AND invalidated = 0
+                         WHERE (scope_key = 'project' OR scope_key LIKE 'project:%')
+                           AND tier != ?1
+                           AND forgotten = 0 AND invalidated = 0
                          ORDER BY scope_key ASC
-                         LIMIT ?1",
+                         LIMIT ?2",
                     )?;
-                    let rows = stmt.query_map(params![cap], |row| row.get::<_, String>(0))?;
-                    rows.collect::<Result<Vec<_>, _>>()?
+                    let mut keys = Vec::with_capacity(MAX_SCOPES_PER_UNSCOPED_SEARCH);
+                    keys.push(global_key);
+                    let rows = stmt.query_map(params![EXCHANGE_TIER, project_cap], |row| {
+                        row.get::<_, String>(0)
+                    })?;
+                    for row in rows {
+                        keys.push(row?);
+                    }
+                    keys
                 }
             };
 
             let mut all_hits = Vec::new();
             for skey in scope_keys {
-                let hits = polyphonic_recall(&mut conn, &skey, &query, &options)?;
+                let hits = recall_with_few_exchanges(&mut conn, &skey, &query, &options, 0)?;
                 all_hits.extend(hits);
             }
             drop(conn);

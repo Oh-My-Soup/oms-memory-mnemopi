@@ -14,14 +14,16 @@ use rusqlite::{TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    MAX_CONTENT_BYTES, MAX_MEMORY_ENTRY_ID_LEN, MAX_TOOL_OUTPUT_BYTES, MemoryEntryId,
-    memory_edit_footprint, run_blocking_tool, truncate_utf8_bytes,
+    MAX_CONTENT_BYTES, MAX_EXTRACTED_RELATIONS, MAX_MEMORY_ENTRY_ID_LEN, MAX_TOOL_OUTPUT_BYTES,
+    MemoryEntryId, memory_edit_footprint, run_blocking_tool, truncate_utf8_bytes,
 };
 use crate::{
     beliefs::BeliefLedger,
+    consolidate::reindex_episode_relations_tx,
     db::{
-        DEFAULT_EMBEDDING_DIM, MnemopiError, MnemopiStore, encode_binary_sign_vector,
-        encode_f32_blob, get_episode_conn, hash_ngram_embed, now_unix_ms, scope_key, u64_to_i64,
+        DEFAULT_EMBEDDING_DIM, EXCHANGE_TIER, MnemopiError, MnemopiStore,
+        encode_binary_sign_vector, encode_f32_blob, get_episode_conn, hash_ngram_embed,
+        now_unix_ms, scope_key, u64_to_i64,
     },
 };
 
@@ -329,7 +331,7 @@ impl Tool for MemoryEditTool {
         let entry_id = input.id;
         let replacement_id = input.replacement_id;
 
-        run_blocking_tool(ctx.cancel, move || {
+        run_blocking_tool(ctx.cancel, move |cancel| {
             let project_key = scope_key(&default_scope);
             let global_key = scope_key(&ExecutionContextScope::UserGlobal);
             let is_accessible = |skey: &str| skey == project_key || skey == global_key;
@@ -338,6 +340,11 @@ impl Tool for MemoryEditTool {
             let now_i64 = u64_to_i64(now_ms, "timestamp_ms").map_err(SdkError::from)?;
 
             let mut conn = store.lock().map_err(SdkError::from)?;
+            if cancel.is_cancelled() {
+                return Err(SdkError::Cancelled(
+                    "memory_edit cancelled before transaction".to_owned(),
+                ));
+            }
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(MnemopiError::from)
@@ -345,7 +352,9 @@ impl Tool for MemoryEditTool {
 
             let existing = get_episode_conn(&tx, entry_id.as_str())
                 .map_err(SdkError::from)?
-                .filter(|episode| is_accessible(&episode.scope_key))
+                .filter(|episode| {
+                    is_accessible(&episode.scope_key) && episode.tier != EXCHANGE_TIER
+                })
                 .ok_or_else(|| {
                     SdkError::NotFound(format!("memory entry `{entry_id}` not found"))
                 })?;
@@ -381,6 +390,9 @@ impl Tool for MemoryEditTool {
                             "cannot update retracted or invalidated memory entry `{entry_id}`"
                         )));
                     }
+                    let content_changed = new_content
+                        .as_deref()
+                        .is_some_and(|updated_text| updated_text != existing.content);
                     let final_content = new_content.unwrap_or_else(|| existing.content.clone());
                     let final_importance = new_importance.unwrap_or(existing.importance);
                     let emb = hash_ngram_embed(&final_content, DEFAULT_EMBEDDING_DIM);
@@ -388,6 +400,20 @@ impl Tool for MemoryEditTool {
                     let bin_vec = encode_binary_sign_vector(&emb);
                     let new_digest = ContentDigest::sha256_of(final_content.as_bytes());
                     let new_blob_ref = BlobRef::from_sha256_digest(&new_digest);
+
+                    if content_changed {
+                        reindex_episode_relations_tx(
+                            &tx,
+                            &existing.scope_key,
+                            entry_id.as_str(),
+                            &final_content,
+                            &existing.metadata,
+                            now_ms,
+                            MAX_EXTRACTED_RELATIONS,
+                            true,
+                        )
+                        .map_err(SdkError::from)?;
+                    }
 
                     let (meta_map, audit_len) =
                         append_audit_trail(existing.metadata, &audit_entry)
@@ -517,15 +543,24 @@ impl Tool for MemoryEditTool {
                         )));
                     }
                     if let Some(repl_id) = &replacement_id {
-                        let repl_exists = get_episode_conn(&tx, repl_id.as_str())
+                        let repl = get_episode_conn(&tx, repl_id.as_str())
                             .map_err(SdkError::from)?
-                            .is_some_and(|ep| {
-                                is_accessible(&ep.scope_key) && !ep.forgotten && !ep.invalidated
-                            });
-                        if !repl_exists {
-                            return Err(SdkError::NotFound(format!(
-                                "replacement memory entry `{repl_id}` not found"
-                            )));
+                            .filter(|ep| {
+                                is_accessible(&ep.scope_key)
+                                    && ep.tier != EXCHANGE_TIER
+                                    && !ep.forgotten
+                                    && !ep.invalidated
+                            })
+                            .ok_or_else(|| {
+                                SdkError::NotFound(format!(
+                                    "replacement memory entry `{repl_id}` not found"
+                                ))
+                            })?;
+                        if existing.scope_key == global_key && repl.scope_key != global_key {
+                            return Err(SdkError::InvalidArgument(
+                                "global memory entry cannot reference a project-local replacement_id"
+                                    .to_owned(),
+                            ));
                         }
                     }
 
@@ -566,6 +601,20 @@ impl Tool for MemoryEditTool {
                     .map_err(MnemopiError::from)
                     .map_err(SdkError::from)?;
 
+                    tx.execute(
+                        "DELETE FROM facts WHERE episode_id = ?1",
+                        params![entry_id.as_str()],
+                    )
+                    .map_err(MnemopiError::from)
+                    .map_err(SdkError::from)?;
+
+                    tx.execute(
+                        "DELETE FROM triples WHERE episode_id = ?1",
+                        params![entry_id.as_str()],
+                    )
+                    .map_err(MnemopiError::from)
+                    .map_err(SdkError::from)?;
+
                     BeliefLedger::invalidate_episode_tx(&tx, &existing.scope_key, entry_id.as_str())
                         .map_err(SdkError::from)?;
 
@@ -573,6 +622,11 @@ impl Tool for MemoryEditTool {
                 }
             };
 
+            if cancel.is_cancelled() {
+                return Err(SdkError::Cancelled(
+                    "memory_edit cancelled before commit".to_owned(),
+                ));
+            }
             tx.commit()
                 .map_err(MnemopiError::from)
                 .map_err(SdkError::from)?;

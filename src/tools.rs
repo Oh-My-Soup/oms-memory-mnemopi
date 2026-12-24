@@ -369,26 +369,52 @@ pub(crate) fn truncate_utf8_bytes(text: &str, max_bytes: usize, suffix: &str) ->
 }
 
 /// Execute blocking SQLite/filesystem work off the async executor, honoring cancellation.
+///
+/// The [`oms_sdk::CancelSignal`] is passed into `work` so mutating tools check cancellation
+/// *before* committing SQLite transactions and never discard an already-committed mutation.
 pub(crate) async fn run_blocking_tool<T, F>(
     cancel: oms_sdk::CancelSignal,
     work: F,
 ) -> Result<T, SdkError>
 where
     T: Send + 'static,
-    F: FnOnce() -> Result<T, SdkError> + Send + 'static,
+    F: FnOnce(&oms_sdk::CancelSignal) -> Result<T, SdkError> + Send + 'static,
 {
     if cancel.is_cancelled() {
         return Err(SdkError::Cancelled(
             "memory tool cancelled before execution".to_owned(),
         ));
     }
-    let result = tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|error| SdkError::Internal(format!("mnemopi tool task failed: {error}")))??;
-    if cancel.is_cancelled() {
-        return Err(SdkError::Cancelled(
-            "memory tool cancelled during execution".to_owned(),
-        ));
+    tokio::task::spawn_blocking(move || {
+        if cancel.is_cancelled() {
+            return Err(SdkError::Cancelled(
+                "memory tool cancelled before execution".to_owned(),
+            ));
+        }
+        work(&cancel)
+    })
+    .await
+    .map_err(|error| SdkError::Internal(format!("mnemopi tool task failed: {error}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_sdk::CancelSignal;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn run_blocking_tool_preserves_result_when_cancelled_after_work_commits() {
+        let (cancel_tx, cancel_signal) = CancelSignal::channel();
+        let outcome = run_blocking_tool(cancel_signal, move |_cancel| {
+            // Simulate a late cancel arriving after SQLite commit has already completed.
+            assert!(cancel_tx.send(true).is_ok());
+            Ok("committed")
+        })
+        .await;
+        assert_eq!(
+            outcome.expect("committed result must not be discarded"),
+            "committed"
+        );
     }
-    Ok(result)
 }

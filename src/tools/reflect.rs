@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     beliefs::{BeliefLedger, BeliefRecord, BeliefStatus},
-    consolidate::reflect,
+    consolidate::reflect_with_max_exchanges,
     db::{MnemopiStore, TripleRecord},
     recall::{RecallHit, RecallOptions},
 };
@@ -187,9 +187,9 @@ impl Tool for MemoryReflectTool {
 
         let store = self.store.clone();
         let default_scope = self.default_scope.clone();
-        run_blocking_tool(ctx.cancel, move || {
+        run_blocking_tool(ctx.cancel, move |cancel| {
             let effective_query = match &context_opt {
-                Some(extra) => format!("{query}\n\nAdditional context:\n{extra}"),
+                Some(extra) => format!("{query}\n{extra}"),
                 None => query.clone(),
             };
             let options = RecallOptions {
@@ -206,8 +206,14 @@ impl Tool for MemoryReflectTool {
             {
                 let mut conn = store.lock().map_err(SdkError::from)?;
                 for (logical_scope, skey) in targets {
-                    let summary = reflect(&mut conn, &skey, &effective_query, &options)
-                        .map_err(SdkError::from)?;
+                    if cancel.is_cancelled() {
+                        return Err(SdkError::Cancelled(
+                            "memory_reflect cancelled during execution".to_owned(),
+                        ));
+                    }
+                    let summary =
+                        reflect_with_max_exchanges(&mut conn, &skey, &effective_query, &options, 0)
+                            .map_err(SdkError::from)?;
                     for hit in summary.episodes {
                         episodes.push((logical_scope, hit));
                     }
@@ -227,6 +233,11 @@ impl Tool for MemoryReflectTool {
                         }
                     }
                 }
+            }
+            if cancel.is_cancelled() {
+                return Err(SdkError::Cancelled(
+                    "memory_reflect cancelled during execution".to_owned(),
+                ));
             }
 
             episodes.sort_by(|lhs, rhs| {
@@ -289,10 +300,9 @@ impl Tool for MemoryReflectTool {
 
             let mut episode_details = Vec::with_capacity(episodes.len());
             for (scope, hit) in &episodes {
-                let uri = MemoryEntryId::new(hit.episode.id.clone()).map_or_else(
-                    |_| format!("memory://entry/{}", hit.episode.id),
-                    |id| id.memory_uri(),
-                );
+                let entry_id =
+                    MemoryEntryId::new(hit.episode.id.clone()).map_err(SdkError::from)?;
+                let uri = entry_id.memory_uri();
                 let (preview, clipped) =
                     truncate_utf8_bytes(&hit.episode.content, MAX_PREVIEW_BYTES, "…");
                 lines.push(format!(

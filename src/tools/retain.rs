@@ -439,7 +439,7 @@ impl Tool for MemoryRetainTool {
         let branch_id = invocation.branch_id;
         let turn_id = invocation.turn_id;
 
-        run_blocking_tool(ctx.cancel, move || {
+        run_blocking_tool(ctx.cancel, move |cancel| {
             // Perform confined filesystem evidence validation and hashing BEFORE locking SQLite.
             let evidence = match &validated.evidence_path_raw {
                 Some(raw_path) => {
@@ -448,6 +448,11 @@ impl Tool for MemoryRetainTool {
                 }
                 None => None,
             };
+            if cancel.is_cancelled() {
+                return Err(SdkError::Cancelled(
+                    "memory_retain cancelled before transaction".to_owned(),
+                ));
+            }
 
             let target_scope_key = validated.scope.resolve_scope_key(&default_scope);
 
@@ -593,6 +598,11 @@ impl Tool for MemoryRetainTool {
                 .map_err(SdkError::from)?;
             }
 
+            if cancel.is_cancelled() {
+                return Err(SdkError::Cancelled(
+                    "memory_retain cancelled before commit".to_owned(),
+                ));
+            }
             tx.commit()
                 .map_err(MnemopiError::from)
                 .map_err(SdkError::from)?;
