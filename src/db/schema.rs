@@ -3,12 +3,19 @@
 use std::{
     path::Path,
     sync::{Mutex, PoisonError},
+    thread,
+    time::{Duration, Instant},
 };
 
 use oms_platform_user::private;
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 
 use super::error::MnemopiError;
+
+/// How long to wait for a database that another connection has locked.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Pause between two attempts to switch a locked database to WAL mode.
+const BUSY_PAUSE: Duration = Duration::from_millis(5);
 
 /// Held while [`prepare_private_sqlite_file`] has a database file open. Closing any descriptor of a
 /// file drops all POSIX locks that the process holds on it, including those of a SQLite connection
@@ -97,11 +104,34 @@ pub(super) fn truncate_wal(conn: &Connection) -> Result<(), MnemopiError> {
     Ok(())
 }
 
+/// Switch the database to WAL mode and return the mode that it has now.
+///
+/// SQLite does not use its busy timeout for this switch. It fails at once while another connection
+/// does the same or closes, so wait here.
+fn enable_wal(conn: &Connection) -> rusqlite::Result<String> {
+    let start = Instant::now();
+    loop {
+        match conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0)) {
+            Err(error) if is_locked(&error) && start.elapsed() < BUSY_TIMEOUT => {
+                thread::sleep(BUSY_PAUSE);
+            }
+            switched => return switched,
+        }
+    }
+}
+
+fn is_locked(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
 pub(super) fn configure_and_init_schema(
     conn: &Connection,
     expect_wal: bool,
 ) -> Result<(), MnemopiError> {
-    let mode: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))?;
+    let mode = enable_wal(conn)?;
     if expect_wal && !mode.eq_ignore_ascii_case("wal") {
         return Err(MnemopiError::Internal(format!(
             "failed to enable WAL mode; got `{mode}`"
@@ -341,11 +371,7 @@ fn keep_one_active_belief(conn: &Connection) -> Result<(), MnemopiError> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::atomic::{AtomicBool, Ordering},
-        thread,
-        time::Duration,
-    };
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
 

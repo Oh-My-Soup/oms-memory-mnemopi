@@ -2,6 +2,8 @@
 
 #![allow(clippy::let_underscore_must_use, reason = "test code")]
 
+use std::{sync::Barrier, thread};
+
 use oms_contracts::{
     BlobRef, BranchId, CanonicalMessage, ContentBlock, ContentDigest, ExecutionContextScope,
     IdempotencyKey, LogicalCallId, MessageRole, ModuleId, ModuleManifest, PromptRegion,
@@ -1993,4 +1995,26 @@ fn a_failed_promotion_does_not_store_the_item_twice() {
     let report = mem.consolidate(&scope).expect("consolidate");
     assert_eq!(report.promoted_episode_ids.len(), 1);
     assert_eq!(mem.scope_counts(&scope).unwrap().episodic_memory, 1);
+}
+
+/// SQLite does not wait for other connections when it switches a new database to WAL mode.
+#[test]
+fn a_new_database_can_be_opened_many_times_at_once() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "oms-mnemopi-open-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let start = Barrier::new(8);
+    for round in 0..50 {
+        let path = tmp_dir.join(format!("{round}.sqlite"));
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    MnemopiMemorySystem::open(&path).unwrap();
+                });
+            }
+        });
+    }
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
 }
