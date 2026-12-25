@@ -5,6 +5,12 @@ mod hybrid;
 mod local;
 mod openai;
 
+use std::{
+    future::{Future, poll_fn},
+    pin::pin,
+    task::Poll,
+};
+
 use async_trait::async_trait;
 use oms_sdk::CancelSignal;
 
@@ -203,6 +209,30 @@ pub fn validate_and_normalize_embedding(
             "embedding provider returned non-finite or zero-norm vector".to_owned(),
         )
     })
+}
+
+/// Race an async operation against cooperative cancellation, dropping `fut` immediately
+/// when `cancel` fires instead of waiting for network or daemon timeouts.
+pub(super) async fn race_with_cancel<T>(
+    fut: impl Future<Output = T>,
+    cancel: &CancelSignal,
+) -> Option<T> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let mut cancel_wait = cancel.clone();
+    let mut fut_pin = pin!(fut);
+    let mut cancel_pin = pin!(cancel_wait.cancelled());
+    poll_fn(|task_ctx| {
+        if cancel_pin.as_mut().poll(task_ctx).is_ready() {
+            return Poll::Ready(None);
+        }
+        if let Poll::Ready(output) = fut_pin.as_mut().poll(task_ctx) {
+            return Poll::Ready(Some(output));
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 #[cfg(test)]

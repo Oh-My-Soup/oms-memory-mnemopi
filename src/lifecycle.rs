@@ -15,7 +15,7 @@ use crate::{
     beliefs::{BeliefAuthority, BeliefObserveOutcome},
     consolidate::{ConsolidationReport, ReflectionSummary},
     db::{DEFAULT_EMBEDDING_DIM, EmbeddingFingerprint, hash_ngram_embed, scope_key},
-    embeddings::HybridRerankConfig,
+    embeddings::{HybridRerankConfig, validate_and_normalize_embedding},
     recall::{RecallHit, RecallOptions},
     rewards::RewardEntry,
     tools::MemoryScopeFilter,
@@ -336,12 +336,10 @@ pub struct ScopedRecallResult {
 
 impl MnemopiMemorySystem {
     /// Embed a single text via the configured [`crate::embeddings::EmbeddingProvider`], falling
-    /// back gracefully to deterministic local hash-ngram embedding if the provider fails so live
-    /// turn/recall hooks never drop memories or break prompt assembly.
-    pub(crate) async fn embed_text_best_effort(
-        &self,
-        text: &str,
-    ) -> (Vec<f32>, EmbeddingFingerprint, bool) {
+    /// back gracefully to deterministic local hash-ngram embedding if the provider fails or
+    /// returns an invalid vector so live turn/recall hooks never drop memories or break prompt
+    /// assembly.
+    async fn embed_text_best_effort(&self, text: &str) -> (Vec<f32>, EmbeddingFingerprint, bool) {
         if text.trim().is_empty() {
             let dim = self.embedding_provider.dimensions();
             return (
@@ -351,10 +349,18 @@ impl MnemopiMemorySystem {
             );
         }
         match self.embedding_provider.embed_one(text).await {
-            Ok(vector) if vector.len() == self.embedding_provider.dimensions() => {
-                (vector, self.embedding_provider.fingerprint(), true)
-            }
-            Ok(_) | Err(_) => (
+            Ok(vector) => match validate_and_normalize_embedding(
+                &vector,
+                self.embedding_provider.dimensions(),
+            ) {
+                Ok(normalized) => (normalized, self.embedding_provider.fingerprint(), true),
+                Err(_) => (
+                    hash_ngram_embed(text, DEFAULT_EMBEDDING_DIM),
+                    EmbeddingFingerprint::hash_ngram(DEFAULT_EMBEDDING_DIM),
+                    false,
+                ),
+            },
+            Err(_) => (
                 hash_ngram_embed(text, DEFAULT_EMBEDDING_DIM),
                 EmbeddingFingerprint::hash_ngram(DEFAULT_EMBEDDING_DIM),
                 false,

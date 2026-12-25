@@ -33,7 +33,7 @@ fn is_stop_word(word: &str) -> bool {
 }
 
 /// Build a safe quoted FTS5 `OR` query string from raw user text, returning `(fts_query, has_content_words)`.
-pub(crate) fn build_safe_fts_query(query: &str) -> Option<(String, bool)> {
+fn build_safe_fts_query(query: &str) -> Option<(String, bool)> {
     let mut tokens = tokenize_words(query);
     let has_content_words = tokens
         .iter()
@@ -64,17 +64,21 @@ pub(crate) fn build_safe_fts_query(query: &str) -> Option<(String, bool)> {
 
 /// Query raw SQLite FTS5 `bm25(fts_episodes)` scores (lower/more-negative = better match)
 /// for active episodes in `scope_key`, used by the hybrid dense+lexical reranker.
-pub(crate) fn fts_bm25_scores(
+pub(super) fn fts_bm25_scores(
     conn: &Connection,
     scope_key: &str,
     query: &str,
     include_exchanges: bool,
+    exclude_session: Option<SessionId>,
     limit: usize,
 ) -> Result<BTreeMap<String, f64>, MnemopiError> {
     let Some((fts_query, has_content_words)) = build_safe_fts_query(query) else {
         return Ok(BTreeMap::new());
     };
     let cap = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+    let excluded_id = exclude_session
+        .map(|session_id| u64_to_i64(session_id.as_u64(), "session_id"))
+        .transpose()?;
     let mut stmt = conn.prepare(
         "SELECT e.id, bm25(fts_episodes) AS bm25_rank
          FROM fts_episodes
@@ -83,9 +87,11 @@ pub(crate) fn fts_bm25_scores(
            AND e.scope_key = ?2
            AND e.forgotten = 0
            AND e.invalidated = 0
-           AND (e.tier != ?3 OR ?4)
+           AND (e.tier != ?3
+                OR (?4 AND (?5 IS NULL
+                            OR json_extract(e.metadata_json, '$.session_id') IS NOT ?5)))
          ORDER BY bm25_rank ASC, e.id ASC
-         LIMIT ?5",
+         LIMIT ?6",
     )?;
     let rows = stmt.query_map(
         params![
@@ -93,6 +99,7 @@ pub(crate) fn fts_bm25_scores(
             scope_key,
             EXCHANGE_TIER,
             include_exchanges && has_content_words,
+            excluded_id,
             cap
         ],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)),

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use oms_contracts::ExecutionContextScope;
+use oms_mnemopi_kernel::NUM_POLYPHONIC_VOICES;
 use rusqlite::params;
 
 use super::{MemoryVisibilityScope, ScopedRecallHit, ScopedRecallOptions, ScopedRecallResult};
@@ -12,14 +13,78 @@ use crate::{
     consolidate::ReflectionSummary,
     db::{
         EXCHANGE_TIER, EmbeddingFingerprint, MnemopiError, TripleRecord, cosine_similarity,
-        scope_key,
+        now_unix_ms, scope_key, tokenize_words, u64_to_i64,
     },
     embeddings::{HybridRecallHit, HybridRerankConfig, hybrid_dense_lexical_recall},
-    recall::{RecallHit, recall_with_few_exchanges},
+    recall::{
+        POLYPHONIC_RRF_K, RecallHit, mmr_rerank, polyphonic_recall_candidates, record_access,
+    },
 };
 
 /// Maximum triples collected during a scoped reflection synthesis (`CS-37`).
 const MAX_SCOPED_REFLECT_TRIPLES: usize = 64;
+
+/// Maximum hybrid candidates fetched per scope before fusion and MMR selection (`CS-37`).
+const MAX_SCOPED_HYBRID_CANDIDATES: usize = 256;
+
+/// Relative weight for scale-normalized polyphonic RRF scores during hybrid fusion.
+const POLY_FUSION_WEIGHT: f64 = 0.5;
+
+/// Relative weight for hybrid dense+BM25 scores during hybrid fusion.
+const HYBRID_FUSION_WEIGHT: f64 = 0.5;
+
+fn content_word_set(text: &str) -> BTreeSet<String> {
+    tokenize_words(text)
+        .into_iter()
+        .filter(|word| word.len() >= 2)
+        .collect()
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "word counts of in-memory episodes stay far below 2^53"
+)]
+fn word_set_jaccard(lhs: &BTreeSet<String>, rhs: &BTreeSet<String>) -> f64 {
+    if lhs.is_empty() || rhs.is_empty() {
+        return 0.0;
+    }
+    let intersection = lhs.intersection(rhs).count();
+    let union = lhs.len() + rhs.len() - intersection;
+    if union == 0 {
+        0.0
+    } else {
+        (intersection as f64) / (union as f64)
+    }
+}
+
+/// Theoretical 5-voice RRF ceiling (`NUM_POLYPHONIC_VOICES / (rrf_k + 1)`) used to map
+/// polyphonic scores onto the same `[0.0, 1.0] * belief_factor * reward_multiplier` scale as
+/// hybrid dense+BM25 scores so joint and single-source hits fuse monotonically.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "NUM_POLYPHONIC_VOICES is 5 and safe_rrf_k feeds a smooth normalization denominator"
+)]
+fn polyphonic_rrf_ceiling(rrf_k: f64) -> f64 {
+    let safe_k = if rrf_k.is_finite() && rrf_k >= 0.0 {
+        rrf_k.round().min(1.0e12)
+    } else {
+        POLYPHONIC_RRF_K
+    };
+    let ceiling = (NUM_POLYPHONIC_VOICES as f64) / (safe_k + 1.0);
+    if ceiling.is_finite() && ceiling > 0.0 {
+        ceiling
+    } else {
+        (NUM_POLYPHONIC_VOICES as f64) / (POLYPHONIC_RRF_K + 1.0)
+    }
+}
+
+fn sanitize_positive_score(score: f64) -> f64 {
+    if score.is_finite() && score > 0.0 {
+        score
+    } else {
+        0.0
+    }
+}
 
 impl MnemopiMemorySystem {
     /// Execute tagged scoped recall across [`MemoryVisibilityScope::Project`],
@@ -59,77 +124,111 @@ impl MnemopiMemorySystem {
             let mut conn = store.lock()?;
             let mut recall_opts = opts.recall.clone();
             recall_opts.query_embedding = Some(query_embedding.clone());
+            recall_opts.exclude_session = recall_opts.exclude_session.or_else(|| {
+                opts.hybrid_rerank
+                    .as_ref()
+                    .and_then(|cfg| cfg.exclude_session)
+            });
 
+            let poly_rrf_ceiling = polyphonic_rrf_ceiling(recall_opts.rrf_k);
             let mut scoped_hits: Vec<ScopedRecallHit> = Vec::new();
             let mut all_active_beliefs: Vec<BeliefRecord> = Vec::new();
             let mut all_triples: Vec<TripleRecord> = Vec::new();
 
             for (scope_tag, skey) in &targets {
-                let mut hybrid_by_id: BTreeMap<String, HybridRecallHit> = BTreeMap::new();
-                if let Some(ref hybrid_cfg) = opts.hybrid_rerank {
-                    let mut cfg = hybrid_cfg.clone();
-                    cfg.include_exchanges = opts.include_exchanges;
-                    let hybrid_hits = hybrid_dense_lexical_recall(
+                if recall_opts.top_k > 0 {
+                    let poly_hits = polyphonic_recall_candidates(
                         &conn,
                         skey,
                         &query_owned,
-                        &query_embedding,
-                        recall_opts.top_k.max(16),
-                        &cfg,
+                        &recall_opts,
+                        max_exchanges,
                     )?;
-                    for hhit in hybrid_hits {
-                        hybrid_by_id.insert(hhit.episode.id.clone(), hhit);
-                    }
-                }
 
-                let poly_hits = recall_with_few_exchanges(
-                    &mut conn,
-                    skey,
-                    &query_owned,
-                    &recall_opts,
-                    max_exchanges,
-                )?;
-                let mut seen_ids = BTreeSet::new();
+                    if let Some(ref hybrid_cfg) = opts.hybrid_rerank {
+                        let mut cfg = hybrid_cfg.clone();
+                        cfg.include_exchanges = opts.include_exchanges;
+                        cfg.exclude_session = recall_opts.exclude_session.or(cfg.exclude_session);
+                        let hybrid_limit = recall_opts
+                            .top_k
+                            .saturating_mul(4)
+                            .clamp(32, MAX_SCOPED_HYBRID_CANDIDATES);
+                        let hybrid_hits = hybrid_dense_lexical_recall(
+                            &conn,
+                            skey,
+                            &query_owned,
+                            &query_embedding,
+                            hybrid_limit,
+                            &cfg,
+                        )?;
+                        let mut hybrid_by_id: BTreeMap<String, HybridRecallHit> = BTreeMap::new();
+                        for hhit in hybrid_hits {
+                            hybrid_by_id.insert(hhit.episode.id.clone(), hhit);
+                        }
 
-                for mut hit in poly_hits {
-                    seen_ids.insert(hit.episode.id.clone());
-                    let dense_cosine = cosine_similarity(&query_embedding, &hit.episode.embedding);
-                    let hybrid_score = if let Some(hhit) = hybrid_by_id.remove(&hit.episode.id) {
-                        hit.score = f64::midpoint(hit.score, hhit.score);
-                        Some(hhit.hybrid_score)
+                        let mut seen_ids = BTreeSet::new();
+                        for mut hit in poly_hits {
+                            seen_ids.insert(hit.episode.id.clone());
+                            let dense_cosine =
+                                cosine_similarity(&query_embedding, &hit.episode.embedding);
+                            let poly_norm = sanitize_positive_score(hit.score / poly_rrf_ceiling);
+                            let (fused_score, hybrid_score) =
+                                if let Some(hhit) = hybrid_by_id.remove(&hit.episode.id) {
+                                    let hybrid_final = sanitize_positive_score(hhit.score);
+                                    (
+                                        POLY_FUSION_WEIGHT * poly_norm
+                                            + HYBRID_FUSION_WEIGHT * hybrid_final,
+                                        Some(hhit.hybrid_score),
+                                    )
+                                } else {
+                                    (POLY_FUSION_WEIGHT * poly_norm, None)
+                                };
+                            hit.score = fused_score;
+                            scoped_hits.push(ScopedRecallHit {
+                                visibility: *scope_tag,
+                                hit,
+                                dense_cosine,
+                                hybrid_score,
+                            });
+                        }
+
+                        // Surface hybrid-only candidates on the same monotonic scale so weaker
+                        // hybrid-only hits cannot outrank joint hits, and defer MMR until after fusion.
+                        for (ep_id, hhit) in hybrid_by_id {
+                            if !seen_ids.insert(ep_id) {
+                                continue;
+                            }
+                            let dense_cosine = hhit.dense_cosine;
+                            let hscore = hhit.hybrid_score;
+                            let hybrid_final = sanitize_positive_score(hhit.score);
+                            let synthesized_hit = RecallHit {
+                                episode: hhit.episode,
+                                score: HYBRID_FUSION_WEIGHT * hybrid_final,
+                                rrf_score: 0.0,
+                                voice_scores: BTreeMap::new(),
+                                belief_status: hhit.belief_status,
+                                wilson_lower_bound: hhit.wilson_lower_bound,
+                                reward_multiplier: hhit.reward_multiplier,
+                            };
+                            scoped_hits.push(ScopedRecallHit {
+                                visibility: *scope_tag,
+                                hit: synthesized_hit,
+                                dense_cosine,
+                                hybrid_score: Some(hscore),
+                            });
+                        }
                     } else {
-                        None
-                    };
-                    scoped_hits.push(ScopedRecallHit {
-                        visibility: *scope_tag,
-                        hit,
-                        dense_cosine,
-                        hybrid_score,
-                    });
-                }
-
-                // Surface strong hybrid dense/lexical hits that weren't already in polyphonic top-K.
-                for (ep_id, hhit) in hybrid_by_id {
-                    if !seen_ids.insert(ep_id) {
-                        continue;
+                        for hit in poly_hits {
+                            let dense_cosine =
+                                cosine_similarity(&query_embedding, &hit.episode.embedding);
+                            scoped_hits.push(ScopedRecallHit {
+                                visibility: *scope_tag,
+                                hit,
+                                dense_cosine,
+                                hybrid_score: None,
+                            });
+                        }
                     }
-                    let dense_cosine = hhit.dense_cosine;
-                    let hscore = hhit.hybrid_score;
-                    let synthesized_hit = RecallHit {
-                        episode: hhit.episode,
-                        score: hhit.score,
-                        rrf_score: hhit.hybrid_score,
-                        voice_scores: BTreeMap::new(),
-                        belief_status: hhit.belief_status,
-                        wilson_lower_bound: hhit.wilson_lower_bound,
-                        reward_multiplier: hhit.reward_multiplier,
-                    };
-                    scoped_hits.push(ScopedRecallHit {
-                        visibility: *scope_tag,
-                        hit: synthesized_hit,
-                        dense_cosine,
-                        hybrid_score: Some(hscore),
-                    });
                 }
 
                 if opts.include_reflection {
@@ -184,7 +283,39 @@ impl MnemopiMemorySystem {
                     })
                     .then_with(|| lhs.hit.episode.id.cmp(&rhs.hit.episode.id))
             });
-            scoped_hits.truncate(recall_opts.top_k);
+
+            // Apply a single unified MMR + near-duplicate pass AFTER score fusion so hybrid-only
+            // near-duplicates cannot bypass MMR diversity filtering.
+            let with_words: Vec<(ScopedRecallHit, BTreeSet<String>)> = scoped_hits
+                .into_iter()
+                .map(|item| {
+                    let words = content_word_set(&item.hit.episode.content);
+                    (item, words)
+                })
+                .collect();
+            let scoped_hits: Vec<ScopedRecallHit> = mmr_rerank(
+                with_words,
+                recall_opts.top_k,
+                recall_opts.mmr_lambda,
+                recall_opts.near_duplicate_jaccard,
+                |(item, _)| item.hit.score,
+                |(_, lhs), (_, rhs)| word_set_jaccard(lhs, rhs),
+            )
+            .into_iter()
+            .map(|(item, _)| item)
+            .collect();
+
+            if !scoped_hits.is_empty() {
+                let now_ms = recall_opts.now_ms.unwrap_or_else(now_unix_ms);
+                let now_i64 = u64_to_i64(now_ms, "last_accessed_ms")?;
+                let accessed: Vec<RecallHit> =
+                    scoped_hits.iter().map(|item| item.hit.clone()).collect();
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "access statistics are best-effort and must not fail a completed recall"
+                )]
+                let _ = record_access(&mut conn, &accessed, now_i64);
+            }
 
             let reflection = if opts.include_reflection {
                 let mut lines = vec![format!(

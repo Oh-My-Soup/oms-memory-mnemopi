@@ -162,6 +162,9 @@ pub(crate) fn insert_episode_tx_with_fingerprint(
         "DELETE FROM deleted_scopes WHERE scope_key = ?1",
         params![input.scope_key],
     )?;
+    if resolved_fp.provider_id != "external" {
+        seed_active_embedding_fingerprint_if_empty_tx(tx, &resolved_fp, now_unix_ms())?;
+    }
 
     Ok(Episode {
         id,
@@ -236,6 +239,29 @@ pub(crate) fn read_active_embedding_fingerprint(
             fingerprint_sha256,
         },
     ))
+}
+
+/// Seed `embedding_metadata` with `fingerprint` only when no active metadata row exists yet.
+fn seed_active_embedding_fingerprint_if_empty_tx(
+    tx: &Transaction<'_>,
+    fingerprint: &EmbeddingFingerprint,
+    updated_at_ms: u64,
+) -> Result<(), MnemopiError> {
+    let dim_i64 = i64::try_from(fingerprint.dimensions).unwrap_or(0);
+    let ts_i64 = u64_to_i64(updated_at_ms, "updated_at_ms")?;
+    tx.execute(
+        "INSERT OR IGNORE INTO embedding_metadata
+            (singleton_key, provider_id, model_id, dimensions, fingerprint_sha256, updated_at_ms)
+         VALUES ('active', ?1, ?2, ?3, ?4, ?5)",
+        params![
+            fingerprint.provider_id,
+            fingerprint.model_id,
+            dim_i64,
+            fingerprint.fingerprint_sha256,
+            ts_i64,
+        ],
+    )?;
+    Ok(())
 }
 
 /// Persist the active [`EmbeddingFingerprint`] in `embedding_metadata` inside a transaction.

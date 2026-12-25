@@ -194,6 +194,16 @@ pub fn retain_working(
     conn: &mut Connection,
     input: WorkingMemoryInput,
 ) -> Result<WorkingMemoryItem, MnemopiError> {
+    retain_working_with_fingerprint(conn, input, None)
+}
+
+/// Insert a recent item into `working_memory`, persisting the exact [`EmbeddingFingerprint`]
+/// of its staged vector so consolidation preserves true per-row embedding provenance.
+pub(crate) fn retain_working_with_fingerprint(
+    conn: &mut Connection,
+    input: WorkingMemoryInput,
+    fingerprint: Option<&EmbeddingFingerprint>,
+) -> Result<WorkingMemoryItem, MnemopiError> {
     if input.scope_key.trim().is_empty() {
         return Err(MnemopiError::InvalidArgument(
             "scope_key must not be empty".to_owned(),
@@ -210,20 +220,36 @@ pub fn retain_working(
     let importance = sanitize_finite_f64(input.importance, 0.6, 0.0, 1.0);
     let placement = sanitize_memory_placement(input.placement);
 
-    let embedding = match input.embedding {
-        Some(vector) => normalize_vector(&vector)
-            .unwrap_or_else(|| hash_ngram_embed(&input.content, DEFAULT_EMBEDDING_DIM)),
-        None => hash_ngram_embed(&input.content, DEFAULT_EMBEDDING_DIM),
+    let (embedding, resolved_fp) = match input.embedding {
+        Some(vector) => match normalize_vector(&vector) {
+            Some(normalized) => {
+                let fp = match fingerprint {
+                    Some(explicit) if explicit.dimensions == normalized.len() => explicit.clone(),
+                    _ => EmbeddingFingerprint::external(normalized.len()),
+                };
+                (normalized, fp)
+            }
+            None => (
+                hash_ngram_embed(&input.content, DEFAULT_EMBEDDING_DIM),
+                EmbeddingFingerprint::hash_ngram(DEFAULT_EMBEDDING_DIM),
+            ),
+        },
+        None => (
+            hash_ngram_embed(&input.content, DEFAULT_EMBEDDING_DIM),
+            EmbeddingFingerprint::hash_ngram(DEFAULT_EMBEDDING_DIM),
+        ),
     };
     let emb_blob = encode_f32_blob(&embedding);
     let bin_vec = encode_binary_sign_vector(&embedding);
+    let emb_dim_i64 = i64::try_from(resolved_fp.dimensions).unwrap_or(0);
     let metadata_json = serde_json::to_string(&input.metadata)?;
 
     conn.execute(
         "INSERT INTO working_memory
             (id, scope_key, session_id, content, importance, created_at_ms, consolidated,
-             placement, metadata_json, embedding_blob, binary_vec)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10)",
+             placement, metadata_json, embedding_blob, binary_vec,
+             embedding_provider, embedding_model, embedding_dim, embedding_fingerprint)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             id,
             input.scope_key,
@@ -235,6 +261,10 @@ pub fn retain_working(
             metadata_json,
             emb_blob,
             bin_vec,
+            resolved_fp.provider_id,
+            resolved_fp.model_id,
+            emb_dim_i64,
+            resolved_fp.fingerprint_sha256,
         ],
     )?;
 
@@ -261,20 +291,20 @@ pub fn consolidate(
     conn: &mut Connection,
     scope_key: &str,
 ) -> Result<ConsolidationReport, MnemopiError> {
-    consolidate_with_fingerprint(conn, scope_key, None)
+    consolidate_with_promoted_map(conn, scope_key).map(|(report, _)| report)
 }
 
-/// Promote unconsolidated `working_memory` items in `scope_key`, tagging promoted episodes with
-/// `fingerprint` when their stored embedding dimensions match.
-pub(crate) fn consolidate_with_fingerprint(
+/// Promote unconsolidated `working_memory` items in `scope_key`, preserving each row's persisted
+/// [`EmbeddingFingerprint`] and returning a `working_id -> episode_id` map for exact belief anchoring.
+pub(crate) fn consolidate_with_promoted_map(
     conn: &mut Connection,
     scope_key: &str,
-    fingerprint: Option<&EmbeddingFingerprint>,
-) -> Result<ConsolidationReport, MnemopiError> {
-    let pending: Vec<WorkingMemoryItem> = {
+) -> Result<(ConsolidationReport, BTreeMap<String, String>), MnemopiError> {
+    let pending: Vec<(WorkingMemoryItem, Option<EmbeddingFingerprint>)> = {
         let mut stmt = conn.prepare(
             "SELECT id, scope_key, session_id, content, importance, created_at_ms, consolidated,
-                    placement, metadata_json, embedding_blob
+                    placement, metadata_json, embedding_blob,
+                    embedding_provider, embedding_model, embedding_dim, embedding_fingerprint
              FROM working_memory
              WHERE scope_key = ?1 AND consolidated = 0
              ORDER BY created_at_ms ASC, id ASC",
@@ -283,7 +313,26 @@ pub(crate) fn consolidate_with_fingerprint(
             let placement_str: String = row.get(7)?;
             let meta_str: String = row.get(8)?;
             let emb_blob: Vec<u8> = row.get(9)?;
-            Ok(WorkingMemoryItem {
+            let emb_provider: String = row.get(10)?;
+            let emb_model: String = row.get(11)?;
+            let emb_dim_i64: i64 = row.get(12)?;
+            let emb_fp_sha: String = row.get(13)?;
+            let embedding = decode_f32_blob(&emb_blob);
+            let row_fp = if !emb_provider.is_empty()
+                && !emb_model.is_empty()
+                && !emb_fp_sha.is_empty()
+                && usize::try_from(emb_dim_i64).ok() == Some(embedding.len())
+            {
+                Some(EmbeddingFingerprint {
+                    provider_id: emb_provider,
+                    model_id: emb_model,
+                    dimensions: embedding.len(),
+                    fingerprint_sha256: emb_fp_sha,
+                })
+            } else {
+                None
+            };
+            let item = WorkingMemoryItem {
                 id: row.get(0)?,
                 scope_key: row.get(1)?,
                 session_id: row.get(2)?,
@@ -293,8 +342,9 @@ pub(crate) fn consolidate_with_fingerprint(
                 consolidated: row.get::<_, i64>(6)? != 0,
                 placement: region_from_db(&placement_str),
                 metadata: serde_json::from_str(&meta_str).unwrap_or_else(|_| serde_json::json!({})),
-                embedding: decode_f32_blob(&emb_blob),
-            })
+                embedding,
+            };
+            Ok((item, row_fp))
         })?;
         let mut items = Vec::new();
         for row in rows {
@@ -304,8 +354,9 @@ pub(crate) fn consolidate_with_fingerprint(
     };
 
     let mut report = ConsolidationReport::default();
+    let mut promoted_by_working_id = BTreeMap::new();
 
-    for item in pending {
+    for (item, row_fp) in pending {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let claimed = tx.execute(
             "UPDATE working_memory SET consolidated = 1 WHERE id = ?1 AND consolidated = 0",
@@ -329,7 +380,8 @@ pub(crate) fn consolidate_with_fingerprint(
             placement: item.placement,
             metadata: item.metadata.clone(),
         };
-        let episode = insert_episode_tx_with_fingerprint(&tx, ep_input, None, fingerprint)?;
+        let episode = insert_episode_tx_with_fingerprint(&tx, ep_input, None, row_fp.as_ref())?;
+        promoted_by_working_id.insert(item.id.clone(), episode.id.clone());
         report.promoted_episode_ids.push(episode.id.clone());
 
         // Extract deterministic facts, triples, and belief claims.
@@ -400,7 +452,7 @@ pub(crate) fn consolidate_with_fingerprint(
         tx.commit()?;
     }
 
-    Ok(report)
+    Ok((report, promoted_by_working_id))
 }
 
 /// Synchronize derived `facts` and `triples` for `episode_id` after its content changes.

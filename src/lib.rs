@@ -241,6 +241,16 @@ impl MnemopiMemorySystem {
         &self,
         mut input: NewEpisodeInput,
     ) -> Result<Episode, MnemopiError> {
+        if input.scope_key.trim().is_empty() {
+            return Err(MnemopiError::InvalidArgument(
+                "scope_key must not be empty".to_owned(),
+            ));
+        }
+        if input.content.trim().is_empty() {
+            return Err(MnemopiError::InvalidArgument(
+                "episode content must not be empty".to_owned(),
+            ));
+        }
         let (vector, fingerprint) = if let Some(explicit) = input.embedding.take() {
             let normalized = normalize_vector(&explicit).ok_or_else(|| {
                 MnemopiError::InvalidArgument(
@@ -251,7 +261,9 @@ impl MnemopiMemorySystem {
             (normalized, fp)
         } else {
             let vec = self.embedding_provider.embed_one(&input.content).await?;
-            (vec, self.embedding_provider.fingerprint())
+            let normalized =
+                validate_and_normalize_embedding(&vec, self.embedding_provider.dimensions())?;
+            (normalized, self.embedding_provider.fingerprint())
         };
         input.embedding = Some(vector);
         let store = self.store.clone();
@@ -534,11 +546,21 @@ impl MemorySystem for MnemopiMemorySystem {
         query: &str,
         scope: &ExecutionContextScope,
     ) -> Result<Vec<PromptContribution>, SdkError> {
+        let uses_default_hash_ngram = self.embedding_provider.provider_id()
+            == HASH_NGRAM_PROVIDER_ID
+            && self.embedding_provider.dimensions() == DEFAULT_EMBEDDING_DIM;
         let query_embedding = if self.default_recall_options.query_embedding.is_none()
-            && self.embedding_provider.provider_id() != HASH_NGRAM_PROVIDER_ID
+            && !uses_default_hash_ngram
             && !query.trim().is_empty()
         {
-            self.embedding_provider.embed_one(query).await.ok()
+            self.embedding_provider
+                .embed_one(query)
+                .await
+                .ok()
+                .and_then(|vec| {
+                    validate_and_normalize_embedding(&vec, self.embedding_provider.dimensions())
+                        .ok()
+                })
         } else {
             None
         };

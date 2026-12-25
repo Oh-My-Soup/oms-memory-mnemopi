@@ -1,6 +1,6 @@
 //! Turn-completion and tool-outcome lifecycle hooks (`on_turn_completed`, `on_tool_outcome`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use oms_contracts::PromptRegion;
 use sha2::{Digest, Sha256};
@@ -13,8 +13,7 @@ use crate::{
     MnemopiMemorySystem,
     beliefs::{BeliefLedger, BeliefObservation},
     consolidate::{
-        ConsolidationReport, WorkingMemoryInput, consolidate_with_fingerprint, reflect,
-        retain_working,
+        WorkingMemoryInput, consolidate_with_promoted_map, reflect, retain_working_with_fingerprint,
     },
     db::{MnemopiError, get_episode_conn, now_unix_ms, sanitize_finite_f64},
     recall::RecallOptions,
@@ -65,30 +64,15 @@ impl MnemopiMemorySystem {
 
         let store = self.store.clone();
         let now_ms = input.now_ms.unwrap_or_else(now_unix_ms);
+        // Reuse the already-computed `staged_embedding` for reflection (whenever `composed_content`
+        // is `None`, both `user_message` and `assistant_message` are blank, so no embedding is needed).
         let query_embedding_for_reflect = if input.synthesize_reflection {
-            let query_seed = composed_content
-                .as_deref()
-                .unwrap_or(input.user_message.as_str());
-            if query_seed.trim().is_empty() {
-                None
-            } else {
-                Some(self.embed_text_best_effort(query_seed).await.0)
-            }
+            staged_embedding.clone()
         } else {
             None
         };
 
         let target_scope_key_out = write_scope_key.clone();
-        let consolidate_keys: Vec<String> = if input.auto_consolidate {
-            input
-                .visibility
-                .resolve_read_targets(&input.project_scope)
-                .into_iter()
-                .map(|(_, skey)| skey)
-                .collect()
-        } else {
-            Vec::new()
-        };
 
         tokio::task::spawn_blocking(move || {
             let mut conn = store.lock()?;
@@ -111,33 +95,19 @@ impl MnemopiMemorySystem {
                     "branch_id": input.branch_id.as_u64(),
                     "turn_id": input.turn_id.as_u64(),
                 });
-                let staged = retain_working(&mut conn, wm)?;
+                let staged =
+                    retain_working_with_fingerprint(&mut conn, wm, Some(&used_fingerprint))?;
                 staged_working_id = Some(staged.id);
             }
 
-            let consolidation = if input.auto_consolidate {
-                let mut merged = ConsolidationReport::default();
-                for skey in &consolidate_keys {
-                    let part =
-                        consolidate_with_fingerprint(&mut conn, skey, Some(&used_fingerprint))?;
-                    merged
-                        .promoted_episode_ids
-                        .extend(part.promoted_episode_ids);
-                    merged.extracted_facts =
-                        merged.extracted_facts.saturating_add(part.extracted_facts);
-                    merged.extracted_triples = merged
-                        .extracted_triples
-                        .saturating_add(part.extracted_triples);
-                    merged.beliefs_recorded = merged
-                        .beliefs_recorded
-                        .saturating_add(part.beliefs_recorded);
-                    merged.contradictions_detected = merged
-                        .contradictions_detected
-                        .saturating_add(part.contradictions_detected);
-                }
-                Some(merged)
+            // Consolidate strictly `write_scope_key` so a Combined project turn hook never
+            // mutates or promotes unrelated UserGlobal working memory.
+            let (consolidation, promoted_by_working_id) = if input.auto_consolidate {
+                let (report, promoted_map) =
+                    consolidate_with_promoted_map(&mut conn, &write_scope_key)?;
+                (Some(report), promoted_map)
             } else {
-                None
+                (None, BTreeMap::new())
             };
 
             let turn_anchor_id = format!(
@@ -146,9 +116,9 @@ impl MnemopiMemorySystem {
                 input.branch_id.as_u64(),
                 input.turn_id.as_u64()
             );
-            let same_scope_anchor_id = consolidation
+            let same_scope_anchor_id = staged_working_id
                 .as_ref()
-                .and_then(|report| report.promoted_episode_ids.last().cloned())
+                .and_then(|wm_id| promoted_by_working_id.get(wm_id).cloned())
                 .or_else(|| staged_working_id.clone())
                 .unwrap_or_else(|| turn_anchor_id.clone());
 
@@ -329,6 +299,7 @@ impl MnemopiMemorySystem {
 
             let mut staged_working_id = None;
             let mut consolidation = None;
+            let mut promoted_by_working_id = BTreeMap::new();
             if let Some(summary) = bounded_summary {
                 let mut wm = WorkingMemoryInput::new(
                     &write_scope_key,
@@ -348,32 +319,34 @@ impl MnemopiMemorySystem {
                     "branch_id": input.branch_id.as_u64(),
                     "turn_id": input.turn_id.as_u64(),
                 });
-                let staged = retain_working(&mut conn, wm)?;
+                let staged =
+                    retain_working_with_fingerprint(&mut conn, wm, Some(&used_fingerprint))?;
                 staged_working_id = Some(staged.id);
                 if input.auto_consolidate {
-                    let report = consolidate_with_fingerprint(
-                        &mut conn,
-                        &write_scope_key,
-                        Some(&used_fingerprint),
-                    )?;
+                    let (report, promoted_map) =
+                        consolidate_with_promoted_map(&mut conn, &write_scope_key)?;
                     consolidation = Some(report);
+                    promoted_by_working_id = promoted_map;
                 }
             }
 
             let belief_outcome = if let Some(claim) = input.belief_observation {
                 let (_, belief_skey) = claim.visibility.resolve_write_target(&input.project_scope);
-                let anchor_id = consolidation
-                    .as_ref()
-                    .and_then(|report| report.promoted_episode_ids.last().cloned())
-                    .or_else(|| staged_working_id.clone())
-                    .unwrap_or_else(|| {
-                        format!(
-                            "tool:{}:{}:{}",
-                            tool_id_owned,
-                            input.session_id.as_u64(),
-                            input.turn_id.as_u64()
-                        )
-                    });
+                let tool_anchor_id = format!(
+                    "tool:{}:{}:{}",
+                    tool_id_owned,
+                    input.session_id.as_u64(),
+                    input.turn_id.as_u64()
+                );
+                let anchor_id = if belief_skey == write_scope_key {
+                    staged_working_id
+                        .as_ref()
+                        .and_then(|wm_id| promoted_by_working_id.get(wm_id).cloned())
+                        .or_else(|| staged_working_id.clone())
+                        .unwrap_or_else(|| tool_anchor_id.clone())
+                } else {
+                    tool_anchor_id
+                };
                 let digest = hex::encode(Sha256::digest(
                     format!(
                         "{}:{}:{}:{}:{}",

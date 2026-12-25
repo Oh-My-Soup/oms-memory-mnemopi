@@ -34,7 +34,8 @@ use super::{
     DEFAULT_EMBEDDING_BATCH_SIZE, DEFAULT_EMBEDDING_TIMEOUT_MS, EmbeddingProvider,
     MAX_EMBEDDING_BATCH_SIZE, MAX_EMBEDDING_DIMENSIONS, MAX_EMBEDDING_INPUT_BYTES,
     MAX_EMBEDDING_TIMEOUT_MS, MIN_EMBEDDING_TIMEOUT_MS, clip_embedding_input,
-    openai::parse_openai_embeddings_response, validate_and_normalize_embedding,
+    openai::{parse_openai_embeddings_response_with_broker, scrub_broker_error},
+    race_with_cancel, validate_and_normalize_embedding,
 };
 use crate::db::{MnemopiError, MnemopiStore, normalize_vector, tokenize_words};
 
@@ -486,6 +487,7 @@ impl LocalDaemonEmbeddingRunner {
                 let clock = Arc::clone(&self.clock);
                 let endpoint_url = self.endpoint_url.clone();
                 let timeout_ms = self.timeout_ms;
+                let cancel_attempt = cancel.clone();
 
                 async move {
                     let epochs = broker.epochs().current();
@@ -505,7 +507,15 @@ impl LocalDaemonEmbeddingRunner {
                         capability_epoch: epochs.capability_epoch,
                     };
 
-                    let response = match broker.execute_http(request).await {
+                    let Some(http_result) =
+                        race_with_cancel(broker.execute_http(request), &cancel_attempt).await
+                    else {
+                        return PreDeltaAttemptOutcome::FatalError(MnemopiError::Internal(
+                            "local embedding daemon request cancelled".to_owned(),
+                        ));
+                    };
+
+                    let response = match http_result {
                         Ok(resp) => resp,
                         Err(sdk_err) => {
                             let is_transient = matches!(
@@ -540,9 +550,12 @@ impl LocalDaemonEmbeddingRunner {
                                 &response.body,
                                 expected_count,
                                 expected_dim,
+                                Some(broker.as_ref()),
                             ) {
                                 Ok(vectors) => PreDeltaAttemptOutcome::Completed(vectors),
-                                Err(parse_err) => PreDeltaAttemptOutcome::FatalError(parse_err),
+                                Err(parse_err) => PreDeltaAttemptOutcome::FatalError(
+                                    scrub_broker_error(&broker, parse_err),
+                                ),
                             }
                         }
                         RetryableHttpOutcome::Retryable {
@@ -770,6 +783,11 @@ impl EmbeddingProvider for LocalDenseEmbeddingProvider {
 
 fn validate_loopback_endpoint(raw_url: &str) -> Result<String, MnemopiError> {
     let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err(MnemopiError::InvalidArgument(
+            "local daemon URL must not be empty".to_owned(),
+        ));
+    }
     let parsed = Url::parse(trimmed).map_err(|error| {
         MnemopiError::InvalidArgument(format!("invalid local daemon URL: {error}"))
     })?;
@@ -782,6 +800,11 @@ fn validate_loopback_endpoint(raw_url: &str) -> Result<String, MnemopiError> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(MnemopiError::InvalidArgument(
             "local daemon URL must not contain embedded userinfo".to_owned(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(MnemopiError::InvalidArgument(
+            "local daemon URL must not contain query parameters or fragments".to_owned(),
         ));
     }
     let is_loopback = match parsed.host() {
@@ -803,15 +826,20 @@ fn parse_local_daemon_response(
     body: &[u8],
     expected_count: usize,
     expected_dim: usize,
+    broker: Option<&ScopedHttpCredentialBroker>,
 ) -> Result<Vec<Vec<f32>>, MnemopiError> {
-    if let Ok(openai_vectors) = parse_openai_embeddings_response(body, expected_count, expected_dim)
+    if let Ok(openai_vectors) =
+        parse_openai_embeddings_response_with_broker(body, expected_count, expected_dim, broker)
     {
         return Ok(openai_vectors);
     }
     let simple: SimpleEmbeddingsResponse = serde_json::from_slice(body).map_err(|error| {
-        MnemopiError::Internal(format!(
-            "invalid local daemon embedding JSON response: {error}"
-        ))
+        let raw = format!("invalid local daemon embedding JSON response: {error}");
+        let broker_scrubbed = match broker {
+            Some(cred_broker) => cred_broker.scrub_diagnostic(&raw),
+            None => raw,
+        };
+        MnemopiError::Internal(scrub_error_message(&broker_scrubbed))
     })?;
     if simple.embeddings.len() != expected_count {
         return Err(MnemopiError::Internal(format!(
@@ -863,8 +891,11 @@ mod tests {
         assert!(validate_loopback_endpoint("http://127.0.0.1:8080/v1/embeddings").is_ok());
         assert!(validate_loopback_endpoint("http://localhost:11434/v1/embeddings").is_ok());
         assert!(validate_loopback_endpoint("http://[::1]:8080/embed").is_ok());
+        assert!(validate_loopback_endpoint("").is_err());
         assert!(validate_loopback_endpoint("https://api.openai.com/v1/embeddings").is_err());
         assert!(validate_loopback_endpoint("http://10.0.0.5:8080/v1/embeddings").is_err());
         assert!(validate_loopback_endpoint("http://user:pass@127.0.0.1:8080/embed").is_err());
+        assert!(validate_loopback_endpoint("http://127.0.0.1:8080/embed?key=secret").is_err());
+        assert!(validate_loopback_endpoint("http://127.0.0.1:8080/embed#fragment").is_err());
     }
 }

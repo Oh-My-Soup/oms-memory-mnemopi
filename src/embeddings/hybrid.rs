@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use oms_contracts::SessionId;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
@@ -9,7 +10,7 @@ use crate::{
     beliefs::{BeliefLedger, EpisodeBeliefStatus},
     db::{
         EXCHANGE_TIER, Episode, MnemopiError, cosine_similarity, map_episode_row, normalize_vector,
-        sanitize_finite_f64,
+        sanitize_finite_f64, u64_to_i64,
     },
     recall::fts_bm25_scores,
     rewards::RewardLedger,
@@ -39,6 +40,9 @@ pub struct HybridRerankConfig {
     pub apply_reward_rerank: bool,
     /// Include retained exchange rows (`tier = 'exchange'`).
     pub include_exchanges: bool,
+    /// Exclude retained exchange rows belonging to this session (e.g. active session transcript).
+    #[serde(default)]
+    pub exclude_session: Option<SessionId>,
 }
 
 impl Default for HybridRerankConfig {
@@ -50,6 +54,7 @@ impl Default for HybridRerankConfig {
             suppress_contradicted: true,
             apply_reward_rerank: true,
             include_exchanges: false,
+            exclude_session: None,
         }
     }
 }
@@ -178,12 +183,18 @@ pub fn hybrid_dense_lexical_recall(
     if top_k == 0 {
         return Ok(Vec::new());
     }
+    let min_cos = sanitize_finite_f64(config.min_dense_cosine, 0.05, -1.0, 1.0);
+    let excluded_id = config
+        .exclude_session
+        .map(|session_id| u64_to_i64(session_id.as_u64(), "session_id"))
+        .transpose()?;
     let normalized_query = normalize_vector(query_embedding);
     let fts_scores = fts_bm25_scores(
         conn,
         scope_key,
         query,
         config.include_exchanges,
+        config.exclude_session,
         MAX_HYBRID_FTS_CANDIDATES,
     )?;
 
@@ -200,10 +211,17 @@ pub fn hybrid_dense_lexical_recall(
              WHERE scope_key = ?1
                AND forgotten = 0
                AND invalidated = 0
-               AND (?2 OR tier != ?3)",
+               AND (tier != ?3
+                    OR (?2 AND (?4 IS NULL
+                                OR json_extract(metadata_json, '$.session_id') IS NOT ?4)))",
         )?;
         let rows = stmt.query_map(
-            params![scope_key, config.include_exchanges, EXCHANGE_TIER],
+            params![
+                scope_key,
+                config.include_exchanges,
+                EXCHANGE_TIER,
+                excluded_id
+            ],
             map_episode_row,
         )?;
         for row in rows {
@@ -214,7 +232,7 @@ pub fn hybrid_dense_lexical_recall(
             let has_fts = fts_scores.contains_key(&episode.id);
             if let Some(sim) = cos {
                 dense_cosines.insert(episode.id.clone(), sim);
-                if sim >= config.min_dense_cosine {
+                if sim.is_finite() && sim >= min_cos {
                     candidate_ids.insert(episode.id.clone());
                 }
             }

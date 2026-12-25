@@ -24,7 +24,7 @@ use url::Url;
 use super::{
     DEFAULT_EMBEDDING_BATCH_SIZE, DEFAULT_EMBEDDING_TIMEOUT_MS, EmbeddingProvider,
     MAX_EMBEDDING_BATCH_SIZE, MAX_EMBEDDING_DIMENSIONS, MAX_EMBEDDING_INPUT_BYTES,
-    MAX_EMBEDDING_TIMEOUT_MS, MIN_EMBEDDING_TIMEOUT_MS, clip_embedding_input,
+    MAX_EMBEDDING_TIMEOUT_MS, MIN_EMBEDDING_TIMEOUT_MS, clip_embedding_input, race_with_cancel,
     validate_and_normalize_embedding,
 };
 use crate::db::MnemopiError;
@@ -461,6 +461,7 @@ impl OpenAiCompatibleEmbeddingProvider {
                 let credential_scope = self.config.credential_scope.clone();
                 let timeout_ms = self.config.timeout_ms;
                 let pinned_epochs = self.pinned_epochs;
+                let cancel_attempt = cancel.clone();
 
                 async move {
                     let epochs = pinned_epochs.unwrap_or_else(|| broker.epochs().current());
@@ -480,7 +481,15 @@ impl OpenAiCompatibleEmbeddingProvider {
                         capability_epoch: epochs.capability_epoch,
                     };
 
-                    let response = match broker.execute_http(request).await {
+                    let Some(http_result) =
+                        race_with_cancel(broker.execute_http(request), &cancel_attempt).await
+                    else {
+                        return PreDeltaAttemptOutcome::FatalError(MnemopiError::Internal(
+                            "embedding request cancelled".to_owned(),
+                        ));
+                    };
+
+                    let response = match http_result {
                         Ok(resp) => resp,
                         Err(sdk_err) => {
                             let is_transient = matches!(
@@ -511,13 +520,16 @@ impl OpenAiCompatibleEmbeddingProvider {
                         &policy,
                     ) {
                         RetryableHttpOutcome::Success => {
-                            match parse_openai_embeddings_response(
+                            match parse_openai_embeddings_response_with_broker(
                                 &response.body,
                                 expected_count,
                                 expected_dim,
+                                Some(broker.as_ref()),
                             ) {
                                 Ok(vectors) => PreDeltaAttemptOutcome::Completed(vectors),
-                                Err(parse_err) => PreDeltaAttemptOutcome::FatalError(parse_err),
+                                Err(parse_err) => PreDeltaAttemptOutcome::FatalError(
+                                    scrub_broker_error(&broker, parse_err),
+                                ),
                             }
                         }
                         RetryableHttpOutcome::Retryable {
@@ -608,15 +620,37 @@ impl EmbeddingProvider for OpenAiCompatibleEmbeddingProvider {
     }
 }
 
+/// Scrub any credential literals (via `broker`) and credential patterns / excess length
+/// (via `scrub_error_message`) from an embedding diagnostic error (`CS-55`, `R19`).
+pub(super) fn scrub_broker_error(
+    broker: &ScopedHttpCredentialBroker,
+    error: MnemopiError,
+) -> MnemopiError {
+    let raw = match error {
+        MnemopiError::Internal(message) => message,
+        other => other.to_string(),
+    };
+    MnemopiError::Internal(scrub_error_message(&broker.scrub_diagnostic(&raw)))
+}
+
 /// Parse an OpenAI-compatible `/v1/embeddings` JSON response body, verifying exact batch length,
 /// unique `0..expected_count` indices, finite components, and exact vector dimensionality.
-pub(super) fn parse_openai_embeddings_response(
+///
+/// Parse errors are scrubbed through `broker` (when provided) and [`scrub_error_message`] so
+/// unexpected upstream JSON string literals can never echo credentials (`CS-55`, `R19`).
+pub(super) fn parse_openai_embeddings_response_with_broker(
     body: &[u8],
     expected_count: usize,
     expected_dim: usize,
+    broker: Option<&ScopedHttpCredentialBroker>,
 ) -> Result<Vec<Vec<f32>>, MnemopiError> {
     let parsed: OpenAiEmbeddingResponse = serde_json::from_slice(body).map_err(|error| {
-        MnemopiError::Internal(format!("invalid embedding JSON response: {error}"))
+        let raw = format!("invalid embedding JSON response: {error}");
+        let broker_scrubbed = match broker {
+            Some(cred_broker) => cred_broker.scrub_diagnostic(&raw),
+            None => raw,
+        };
+        MnemopiError::Internal(scrub_error_message(&broker_scrubbed))
     })?;
     if parsed.data.len() != expected_count {
         return Err(MnemopiError::Internal(format!(
@@ -650,6 +684,15 @@ pub(super) fn parse_openai_embeddings_response(
         vectors.push(vec);
     }
     Ok(vectors)
+}
+
+#[cfg(test)]
+fn parse_openai_embeddings_response(
+    body: &[u8],
+    expected_count: usize,
+    expected_dim: usize,
+) -> Result<Vec<Vec<f32>>, MnemopiError> {
+    parse_openai_embeddings_response_with_broker(body, expected_count, expected_dim, None)
 }
 
 fn map_sdk_error(error: SdkError) -> MnemopiError {

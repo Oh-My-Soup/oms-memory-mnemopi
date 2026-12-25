@@ -262,26 +262,59 @@ impl MnemopiMemorySystem {
         op: MemoryMaintenanceOp,
         cancel: &CancelSignal,
     ) -> Result<MemoryMaintenanceResult, MnemopiError> {
+        if cancel.is_cancelled() {
+            return Err(MnemopiError::Internal(
+                "memory maintenance operation cancelled".to_owned(),
+            ));
+        }
         match op {
             MemoryMaintenanceOp::View {
                 project_scope,
                 visibility,
                 limit,
-            } => Ok(MemoryMaintenanceResult::View(self.view(
-                &project_scope,
-                visibility,
-                limit,
-            )?)),
-            MemoryMaintenanceOp::Stats => Ok(MemoryMaintenanceResult::Stats(self.stats()?)),
+            } => {
+                let mem = self.clone();
+                let report = tokio::task::spawn_blocking(move || {
+                    mem.view(&project_scope, visibility, limit)
+                })
+                .await
+                .map_err(|error| {
+                    MnemopiError::Internal(format!("memory view task failed: {error}"))
+                })??;
+                Ok(MemoryMaintenanceResult::View(report))
+            }
+            MemoryMaintenanceOp::Stats => {
+                let mem = self.clone();
+                let report = tokio::task::spawn_blocking(move || mem.stats())
+                    .await
+                    .map_err(|error| {
+                        MnemopiError::Internal(format!("memory stats task failed: {error}"))
+                    })??;
+                Ok(MemoryMaintenanceResult::Stats(report))
+            }
             MemoryMaintenanceOp::Diagnose => {
-                Ok(MemoryMaintenanceResult::Diagnose(self.diagnose()?))
+                let mem = self.clone();
+                let report = tokio::task::spawn_blocking(move || mem.diagnose())
+                    .await
+                    .map_err(|error| {
+                        MnemopiError::Internal(format!("memory diagnose task failed: {error}"))
+                    })??;
+                Ok(MemoryMaintenanceResult::Diagnose(report))
             }
             MemoryMaintenanceOp::QueueStatus {
                 project_scope,
                 visibility,
-            } => Ok(MemoryMaintenanceResult::QueueStatus(
-                self.queue_status(project_scope.as_ref(), visibility)?,
-            )),
+            } => {
+                let mem = self.clone();
+                let report = tokio::task::spawn_blocking(move || {
+                    mem.queue_status(project_scope.as_ref(), visibility)
+                })
+                .await
+                .map_err(|error| {
+                    MnemopiError::Internal(format!("memory queue_status task failed: {error}"))
+                })??;
+                Ok(MemoryMaintenanceResult::QueueStatus(report))
+            }
             MemoryMaintenanceOp::Sync {
                 project_scope,
                 visibility,

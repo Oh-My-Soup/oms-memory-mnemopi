@@ -13,7 +13,6 @@ use oms_mnemopi_kernel::{
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-pub(crate) use self::voices::fts_bm25_scores;
 pub use self::voices::{fact_voice, fts_voice, graph_voice, temporal_voice, vector_voice};
 use self::voices::{
     fact_voice_with_exchanges, fts_voice_excluding, graph_voice_with_exchanges,
@@ -387,10 +386,32 @@ pub fn polyphonic_recall(
     recall_with_few_exchanges(conn, scope_key, query, options, usize::MAX)
 }
 
-/// [`polyphonic_recall`] with at most `max_exchanges` retained exchanges. Other memories get the
-/// places that are left.
-pub(crate) fn recall_with_few_exchanges(
-    conn: &mut Connection,
+/// Query raw SQLite FTS5 `bm25(fts_episodes)` scores for active episodes in `scope_key`.
+pub(crate) fn fts_bm25_scores(
+    conn: &Connection,
+    scope_key: &str,
+    query: &str,
+    include_exchanges: bool,
+    exclude_session: Option<SessionId>,
+    limit: usize,
+) -> Result<BTreeMap<String, f64>, MnemopiError> {
+    voices::fts_bm25_scores(
+        conn,
+        scope_key,
+        query,
+        include_exchanges,
+        exclude_session,
+        limit,
+    )
+}
+
+/// Execute the 5-voice retrieval, RRF fusion, belief projection, and Wilson reward scoring
+/// stages of [`polyphonic_recall`] without applying MMR truncation or mutating access counts.
+///
+/// Used by scoped hybrid recall so polyphonic and dense+lexical signals can be fused before a
+/// single unified MMR diversity pass and single access-stat update.
+pub(crate) fn polyphonic_recall_candidates(
+    conn: &Connection,
     scope_key: &str,
     query: &str,
     options: &RecallOptions,
@@ -510,6 +531,26 @@ pub(crate) fn recall_with_few_exchanges(
             .total_cmp(&lhs.score)
             .then_with(|| lhs.episode.id.cmp(&rhs.episode.id))
     });
+    Ok(hydrated)
+}
+
+/// [`polyphonic_recall`] with at most `max_exchanges` retained exchanges. Other memories get the
+/// places that are left.
+pub(crate) fn recall_with_few_exchanges(
+    conn: &mut Connection,
+    scope_key: &str,
+    query: &str,
+    options: &RecallOptions,
+    max_exchanges: usize,
+) -> Result<Vec<RecallHit>, MnemopiError> {
+    if options.top_k == 0 {
+        return Ok(Vec::new());
+    }
+    let now_ms = options.now_ms.unwrap_or_else(now_unix_ms);
+    let hydrated = polyphonic_recall_candidates(conn, scope_key, query, options, max_exchanges)?;
+    if hydrated.is_empty() {
+        return Ok(Vec::new());
+    }
 
     let with_words: Vec<(RecallHit, BTreeSet<String>)> = hydrated
         .into_iter()
@@ -544,7 +585,7 @@ pub(crate) fn recall_with_few_exchanges(
 
 /// Record when the episodes of `hits` were recalled, and how often. One transaction, because each
 /// one waits for the disk, and for other processes that write.
-fn record_access(
+pub(crate) fn record_access(
     conn: &mut Connection,
     hits: &[RecallHit],
     now_ms: i64,

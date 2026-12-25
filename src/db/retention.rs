@@ -9,10 +9,10 @@ use oms_contracts::{
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{
-    embedding::{DEFAULT_EMBEDDING_DIM, hash_ngram_embed},
+    embedding::{DEFAULT_EMBEDDING_DIM, EmbeddingFingerprint, hash_ngram_embed},
     error::MnemopiError,
     records::NewEpisodeInput,
-    rows::{insert_episode_tx, now_unix_ms, u64_to_i64},
+    rows::{insert_episode_tx_with_fingerprint, now_unix_ms, u64_to_i64},
     scope::scope_key,
     store::MnemopiStore,
 };
@@ -239,7 +239,8 @@ impl MnemopiStore {
                 None => "From an earlier session:",
             };
             let recalled_text = format!("{introduction}\n{text}");
-            insert_episode_tx(
+            let retention_fp = EmbeddingFingerprint::hash_ngram(DEFAULT_EMBEDDING_DIM);
+            insert_episode_tx_with_fingerprint(
                 &tx,
                 NewEpisodeInput {
                     id: Some(episode_id(&stored_key)),
@@ -259,6 +260,7 @@ impl MnemopiStore {
                     }),
                 },
                 Some(&recalled_text),
+                Some(&retention_fp),
             )?;
         }
         tx.execute(
