@@ -21,7 +21,7 @@ use crate::{
     beliefs::BeliefLedger,
     consolidate::reindex_episode_relations_tx,
     db::{
-        DEFAULT_EMBEDDING_DIM, EXCHANGE_TIER, MnemopiError, MnemopiStore,
+        DEFAULT_EMBEDDING_DIM, EXCHANGE_TIER, EmbeddingFingerprint, MnemopiError, MnemopiStore,
         encode_binary_sign_vector, encode_f32_blob, get_episode_conn, hash_ngram_embed,
         now_unix_ms, scope_key, u64_to_i64,
     },
@@ -396,6 +396,8 @@ impl Tool for MemoryEditTool {
                     let final_content = new_content.unwrap_or_else(|| existing.content.clone());
                     let final_importance = new_importance.unwrap_or(existing.importance);
                     let emb = hash_ngram_embed(&final_content, DEFAULT_EMBEDDING_DIM);
+                    let emb_fp = EmbeddingFingerprint::hash_ngram(DEFAULT_EMBEDDING_DIM);
+                    let emb_dim_i64 = i64::try_from(emb_fp.dimensions).unwrap_or(128);
                     let emb_blob = encode_f32_blob(&emb);
                     let bin_vec = encode_binary_sign_vector(&emb);
                     let new_digest = ContentDigest::sha256_of(final_content.as_bytes());
@@ -439,8 +441,9 @@ impl Tool for MemoryEditTool {
                         "UPDATE episodic_memory
                          SET content = ?1, importance = ?2, embedding_blob = ?3, binary_vec = ?4,
                              content_digest = ?5, blob_ref = ?6, last_accessed_ms = ?7,
-                             metadata_json = ?8
-                         WHERE id = ?9",
+                             metadata_json = ?8, embedding_provider = ?9, embedding_model = ?10,
+                             embedding_dim = ?11, embedding_fingerprint = ?12
+                         WHERE id = ?13",
                         params![
                             final_content,
                             final_importance,
@@ -450,6 +453,10 @@ impl Tool for MemoryEditTool {
                             new_blob_ref.as_str(),
                             now_i64,
                             meta_json,
+                            emb_fp.provider_id,
+                            emb_fp.model_id,
+                            emb_dim_i64,
+                            emb_fp.fingerprint_sha256,
                             entry_id.as_str(),
                         ],
                     )

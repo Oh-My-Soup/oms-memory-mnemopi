@@ -12,7 +12,9 @@ oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
 oms-mnemopi-kernel = { path = "../oms-engine/crates/oms-mnemopi-kernel" }
 oms-platform-fs-safe = { path = "../oms-platform/crates/oms-platform-fs-safe" }
 oms-platform-user = { path = "../oms-platform/crates/oms-platform-user" }
+oms-provider-support = { path = "../oms-contracts/crates/oms-provider-support" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
+oms-security-runtime = { path = "../oms-engine/crates/oms-security-runtime" }
 async-trait = "0.1"
 hex = "0.4"
 rusqlite = { version = "0.44", features = ["bundled"] }
@@ -22,7 +24,19 @@ serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+url = "2"
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
 
 [lints.rust]
 unreachable_pub = "warn"

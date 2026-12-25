@@ -15,11 +15,12 @@ use sha2::{Digest, Sha256};
 use crate::{
     beliefs::{BeliefAuthority, BeliefLedger, BeliefObservation, BeliefRecord},
     db::{
-        DEFAULT_EMBEDDING_DIM, EXCHANGE_TIER, Episode, MnemopiError, NewEpisodeInput, TripleRecord,
-        WorkingMemoryItem, canonical_text, decode_f32_blob, encode_binary_sign_vector,
-        encode_f32_blob, get_episode_conn, hash_ngram_embed, insert_episode_tx, insert_fact_conn,
-        insert_triple_conn, normalize_vector, now_unix_ms, region_from_db, region_to_db,
-        sanitize_finite_f64, sanitize_memory_placement, u64_to_i64,
+        DEFAULT_EMBEDDING_DIM, EXCHANGE_TIER, EmbeddingFingerprint, Episode, MnemopiError,
+        NewEpisodeInput, TripleRecord, WorkingMemoryItem, canonical_text, decode_f32_blob,
+        encode_binary_sign_vector, encode_f32_blob, get_episode_conn, hash_ngram_embed,
+        insert_episode_tx_with_fingerprint, insert_fact_conn, insert_triple_conn, normalize_vector,
+        now_unix_ms, region_from_db, region_to_db, sanitize_finite_f64, sanitize_memory_placement,
+        u64_to_i64,
     },
     recall::{RecallHit, RecallOptions, recall_with_few_exchanges},
     tools::MAX_EXTRACTED_RELATIONS,
@@ -260,6 +261,16 @@ pub fn consolidate(
     conn: &mut Connection,
     scope_key: &str,
 ) -> Result<ConsolidationReport, MnemopiError> {
+    consolidate_with_fingerprint(conn, scope_key, None)
+}
+
+/// Promote unconsolidated `working_memory` items in `scope_key`, tagging promoted episodes with
+/// `fingerprint` when their stored embedding dimensions match.
+pub(crate) fn consolidate_with_fingerprint(
+    conn: &mut Connection,
+    scope_key: &str,
+    fingerprint: Option<&EmbeddingFingerprint>,
+) -> Result<ConsolidationReport, MnemopiError> {
     let pending: Vec<WorkingMemoryItem> = {
         let mut stmt = conn.prepare(
             "SELECT id, scope_key, session_id, content, importance, created_at_ms, consolidated,
@@ -318,7 +329,7 @@ pub fn consolidate(
             placement: item.placement,
             metadata: item.metadata.clone(),
         };
-        let episode = insert_episode_tx(&tx, ep_input, None)?;
+        let episode = insert_episode_tx_with_fingerprint(&tx, ep_input, None, fingerprint)?;
         report.promoted_episode_ids.push(episode.id.clone());
 
         // Extract deterministic facts, triples, and belief claims.
@@ -615,13 +626,25 @@ pub fn edit_memory(
                     "updated episode content must not be empty".to_owned(),
                 ));
             }
-            let emb = match new_embedding {
-                Some(vector) => normalize_vector(&vector)
-                    .unwrap_or_else(|| hash_ngram_embed(&new_content, DEFAULT_EMBEDDING_DIM)),
-                None => hash_ngram_embed(&new_content, DEFAULT_EMBEDDING_DIM),
+            let (emb, fp) = match new_embedding {
+                Some(vector) => match normalize_vector(&vector) {
+                    Some(normalized) => {
+                        let fp = EmbeddingFingerprint::external(normalized.len());
+                        (normalized, fp)
+                    }
+                    None => (
+                        hash_ngram_embed(&new_content, DEFAULT_EMBEDDING_DIM),
+                        EmbeddingFingerprint::hash_ngram(DEFAULT_EMBEDDING_DIM),
+                    ),
+                },
+                None => (
+                    hash_ngram_embed(&new_content, DEFAULT_EMBEDDING_DIM),
+                    EmbeddingFingerprint::hash_ngram(DEFAULT_EMBEDDING_DIM),
+                ),
             };
             let emb_blob = encode_f32_blob(&emb);
             let bin_vec = encode_binary_sign_vector(&emb);
+            let emb_dim_i64 = i64::try_from(fp.dimensions).unwrap_or(0);
             let new_digest = ContentDigest::sha256_of(new_content.as_bytes());
             let new_blob_ref = BlobRef::new(format!("blob:sha256:{}", new_digest.as_hex()))?;
             let now_ms = now_unix_ms();
@@ -644,8 +667,10 @@ pub fn edit_memory(
             tx.execute(
                 "UPDATE episodic_memory
                  SET content = ?1, embedding_blob = ?2, binary_vec = ?3,
-                     content_digest = ?4, blob_ref = ?5, last_accessed_ms = ?6
-                 WHERE id = ?7",
+                     content_digest = ?4, blob_ref = ?5, last_accessed_ms = ?6,
+                     embedding_provider = ?7, embedding_model = ?8,
+                     embedding_dim = ?9, embedding_fingerprint = ?10
+                 WHERE id = ?11",
                 params![
                     new_content,
                     emb_blob,
@@ -653,6 +678,10 @@ pub fn edit_memory(
                     new_digest.as_hex(),
                     new_blob_ref.as_str(),
                     now_i64,
+                    fp.provider_id,
+                    fp.model_id,
+                    emb_dim_i64,
+                    fp.fingerprint_sha256,
                     episode_id,
                 ],
             )?;

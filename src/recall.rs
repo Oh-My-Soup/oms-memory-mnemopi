@@ -13,6 +13,7 @@ use oms_mnemopi_kernel::{
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
+pub(crate) use self::voices::fts_bm25_scores;
 pub use self::voices::{fact_voice, fts_voice, graph_voice, temporal_voice, vector_voice};
 use self::voices::{
     fact_voice_with_exchanges, fts_voice_excluding, graph_voice_with_exchanges,

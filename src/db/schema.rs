@@ -8,9 +8,12 @@ use std::{
 };
 
 use oms_platform_user::private;
-use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior, params};
 
-use super::error::MnemopiError;
+use super::{
+    embedding::{DEFAULT_EMBEDDING_DIM, EmbeddingFingerprint},
+    error::MnemopiError,
+};
 
 /// How long to wait for a database that another connection has locked.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -293,10 +296,103 @@ pub(super) fn configure_and_init_schema(
              erased_at_ms   INTEGER NOT NULL
          );
 
+         -- Active embedding provider/model/dimension fingerprint persisted across restarts
+         -- so provider/model/dimension changes cleanly trigger re-indexing.
+         CREATE TABLE IF NOT EXISTS embedding_metadata (
+             singleton_key       TEXT PRIMARY KEY CHECK (singleton_key = 'active'),
+             provider_id         TEXT NOT NULL,
+             model_id            TEXT NOT NULL,
+             dimensions          INTEGER NOT NULL,
+             fingerprint_sha256  TEXT NOT NULL,
+             updated_at_ms       INTEGER NOT NULL
+         );
+
          COMMIT;",
     )?;
     add_retained_text_column(conn)?;
-    keep_one_active_belief(conn)
+    keep_one_active_belief(conn)?;
+    add_embedding_metadata_columns(conn)
+}
+
+/// Add additive embedding fingerprint columns to `episodic_memory` on existing Wave 1 databases
+/// and backfill deterministic fingerprints from stored `embedding_blob` byte lengths.
+fn add_embedding_metadata_columns(conn: &Connection) -> Result<(), MnemopiError> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let columns = tx
+        .prepare("PRAGMA table_info(episodic_memory)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let has_column = |name: &str| columns.iter().any(|column| column == name);
+
+    if !has_column("embedding_provider") {
+        tx.execute(
+            "ALTER TABLE episodic_memory ADD COLUMN embedding_provider TEXT NOT NULL DEFAULT 'hash-ngram:v1'",
+            [],
+        )?;
+    }
+    if !has_column("embedding_model") {
+        tx.execute(
+            "ALTER TABLE episodic_memory ADD COLUMN embedding_model TEXT NOT NULL DEFAULT 'hash-ngram-128'",
+            [],
+        )?;
+    }
+    if !has_column("embedding_dim") {
+        tx.execute(
+            "ALTER TABLE episodic_memory ADD COLUMN embedding_dim INTEGER NOT NULL DEFAULT 128",
+            [],
+        )?;
+    }
+    if !has_column("embedding_fingerprint") {
+        tx.execute(
+            "ALTER TABLE episodic_memory ADD COLUMN embedding_fingerprint TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+
+    let default_fp = EmbeddingFingerprint::hash_ngram(DEFAULT_EMBEDDING_DIM);
+    let default_dim_i64 = i64::try_from(DEFAULT_EMBEDDING_DIM).unwrap_or(128);
+    let missing_rows: Vec<(String, i64)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, LENGTH(embedding_blob) / 4
+             FROM episodic_memory
+             WHERE embedding_fingerprint = ''",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    for (episode_id, raw_dim) in missing_rows {
+        let dim = usize::try_from(raw_dim).unwrap_or(0);
+        let fp = if raw_dim == default_dim_i64 {
+            default_fp.clone()
+        } else {
+            EmbeddingFingerprint::external(dim)
+        };
+        let dim_i64 = i64::try_from(fp.dimensions).unwrap_or(0);
+        tx.execute(
+            "UPDATE episodic_memory
+             SET embedding_provider = ?1,
+                 embedding_model = ?2,
+                 embedding_dim = ?3,
+                 embedding_fingerprint = ?4
+             WHERE id = ?5",
+            params![
+                fp.provider_id,
+                fp.model_id,
+                dim_i64,
+                fp.fingerprint_sha256,
+                episode_id,
+            ],
+        )?;
+    }
+
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx_episodic_embedding_fp
+             ON episodic_memory(scope_key, embedding_fingerprint)",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Bring the beliefs of older builds up to date: add the columns that they lack, write each status

@@ -1,11 +1,69 @@
-//! Local hash-ngram embeddings, vector math and vector encoding.
+//! Local hash-ngram embeddings, vector math, embedding fingerprints, and vector encoding.
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::text::tokenize_words;
 
 /// Default dimension for deterministic local hash-ngram embeddings.
 pub const DEFAULT_EMBEDDING_DIM: usize = 128;
+
+/// Stable provider identifier for the deterministic hash-ngram embedding fallback.
+pub const HASH_NGRAM_PROVIDER_ID: &str = "hash-ngram:v1";
+
+/// Deterministic identity of an embedding provider, model, and vector dimensionality.
+///
+/// Persisted in SQLite (`embedding_metadata` and `episodic_memory`) so switching embedding
+/// providers, models, or vector dimensions cleanly detects stale vectors and triggers
+/// re-indexing (`rebuild_embeddings`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EmbeddingFingerprint {
+    pub provider_id: String,
+    pub model_id: String,
+    pub dimensions: usize,
+    pub fingerprint_sha256: String,
+}
+
+impl EmbeddingFingerprint {
+    /// Construct an [`EmbeddingFingerprint`] with a platform-independent SHA-256 digest over
+    /// `(provider_id, model_id, dimensions)`.
+    pub fn new(
+        provider_id: impl Into<String>,
+        model_id: impl Into<String>,
+        dimensions: usize,
+    ) -> Self {
+        let provider_id = provider_id.into();
+        let model_id = model_id.into();
+        let dim_u64 = u64::try_from(dimensions).unwrap_or(u64::MAX);
+        let mut hasher = Sha256::new();
+        hasher.update(provider_id.as_bytes());
+        hasher.update(b"\x00");
+        hasher.update(model_id.as_bytes());
+        hasher.update(b"\x00");
+        hasher.update(dim_u64.to_le_bytes());
+        let fingerprint_sha256 = hex::encode(hasher.finalize());
+        Self {
+            provider_id,
+            model_id,
+            dimensions,
+            fingerprint_sha256,
+        }
+    }
+
+    /// Fingerprint for the built-in deterministic hash-ngram embedder at `dimensions`.
+    pub fn hash_ngram(dimensions: usize) -> Self {
+        Self::new(
+            HASH_NGRAM_PROVIDER_ID,
+            format!("hash-ngram-{dimensions}"),
+            dimensions,
+        )
+    }
+
+    /// Fingerprint for caller-supplied external vectors without a named provider.
+    pub fn external(dimensions: usize) -> Self {
+        Self::new("external", format!("external-{dimensions}"), dimensions)
+    }
+}
 
 /// Deterministic local hash-ngram embedder fallback (feature hashing via SHA-256).
 ///

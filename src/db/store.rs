@@ -11,12 +11,14 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use sha2::{Digest, Sha256};
 
 use super::{
+    embedding::EmbeddingFingerprint,
     error::MnemopiError,
     records::{Episode, FactRecord, NewEpisodeInput, ScopeTableCounts, TripleRecord},
     retention::remove_retained_of_branch_tx,
     rows::{
-        get_episode_conn, insert_episode_conn, insert_fact_conn, insert_triple_conn,
-        map_episode_row, now_unix_ms, u64_to_i64,
+        get_episode_conn, insert_episode_conn, insert_episode_tx_with_fingerprint,
+        insert_fact_conn, insert_triple_conn, map_episode_row, now_unix_ms,
+        read_active_embedding_fingerprint, u64_to_i64, write_active_embedding_fingerprint_tx,
     },
     schema::{
         configure_and_init_schema, harden_sqlite_db_files, prepare_private_sqlite_file,
@@ -82,6 +84,39 @@ impl MnemopiStore {
     pub fn insert_episode(&self, input: NewEpisodeInput) -> Result<Episode, MnemopiError> {
         let mut conn = self.lock()?;
         insert_episode_conn(&mut conn, input)
+    }
+
+    /// Insert an episode together with an explicit [`EmbeddingFingerprint`] recorded in SQLite.
+    pub fn insert_episode_with_fingerprint(
+        &self,
+        input: NewEpisodeInput,
+        fingerprint: &EmbeddingFingerprint,
+    ) -> Result<Episode, MnemopiError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let episode = insert_episode_tx_with_fingerprint(&tx, input, None, Some(fingerprint))?;
+        tx.commit()?;
+        Ok(episode)
+    }
+
+    /// Return the currently persisted active [`EmbeddingFingerprint`] from `embedding_metadata`.
+    pub fn active_embedding_fingerprint(
+        &self,
+    ) -> Result<Option<EmbeddingFingerprint>, MnemopiError> {
+        let conn = self.lock()?;
+        read_active_embedding_fingerprint(&conn)
+    }
+
+    /// Record the active [`EmbeddingFingerprint`] in `embedding_metadata`.
+    pub fn set_active_embedding_fingerprint(
+        &self,
+        fingerprint: &EmbeddingFingerprint,
+    ) -> Result<(), MnemopiError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        write_active_embedding_fingerprint_tx(&tx, fingerprint, now_unix_ms())?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Fetch a single episode by `episode_id`.
@@ -380,7 +415,11 @@ impl MnemopiStore {
         &self,
         scope: &ExecutionContextScope,
     ) -> Result<ScopeTableCounts, MnemopiError> {
-        let skey = scope_key(scope);
+        self.scope_counts_for_key(&scope_key(scope))
+    }
+
+    /// Inspect row counts across every table for a raw `scope_key`.
+    pub fn scope_counts_for_key(&self, skey: &str) -> Result<ScopeTableCounts, MnemopiError> {
         let conn = self.lock()?;
         let count_where = |table: &str| -> Result<usize, MnemopiError> {
             let sql = format!("SELECT COUNT(*) FROM {table} WHERE scope_key = ?1");

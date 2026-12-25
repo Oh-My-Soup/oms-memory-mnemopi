@@ -7,8 +7,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 
 use super::{
     embedding::{
-        DEFAULT_EMBEDDING_DIM, decode_f32_blob, encode_binary_sign_vector, encode_f32_blob,
-        hash_ngram_embed, normalize_vector,
+        DEFAULT_EMBEDDING_DIM, EmbeddingFingerprint, decode_f32_blob, encode_binary_sign_vector,
+        encode_f32_blob, hash_ngram_embed, normalize_vector,
     },
     error::MnemopiError,
     records::{Episode, FactRecord, NewEpisodeInput, TripleRecord},
@@ -61,6 +61,16 @@ pub(crate) fn insert_episode_tx(
     input: NewEpisodeInput,
     recalled_text: Option<&str>,
 ) -> Result<Episode, MnemopiError> {
+    insert_episode_tx_with_fingerprint(tx, input, recalled_text, None)
+}
+
+/// Insert an episode with an explicit [`EmbeddingFingerprint`] recorded alongside its vector.
+pub(crate) fn insert_episode_tx_with_fingerprint(
+    tx: &Transaction<'_>,
+    input: NewEpisodeInput,
+    recalled_text: Option<&str>,
+    fingerprint: Option<&EmbeddingFingerprint>,
+) -> Result<Episode, MnemopiError> {
     if input.scope_key.trim().is_empty() {
         return Err(MnemopiError::InvalidArgument(
             "scope_key must not be empty".to_owned(),
@@ -79,13 +89,28 @@ pub(crate) fn insert_episode_tx(
     let placement = sanitize_memory_placement(input.placement);
     let importance = sanitize_finite_f64(input.importance, 0.5, 0.0, 1.0);
 
-    let embedding = match input.embedding {
-        Some(vector) => normalize_vector(&vector)
-            .unwrap_or_else(|| hash_ngram_embed(&input.content, DEFAULT_EMBEDDING_DIM)),
-        None => hash_ngram_embed(&input.content, DEFAULT_EMBEDDING_DIM),
+    let (embedding, resolved_fp) = match input.embedding {
+        Some(vector) => match normalize_vector(&vector) {
+            Some(normalized) => {
+                let fp = match fingerprint {
+                    Some(explicit) if explicit.dimensions == normalized.len() => explicit.clone(),
+                    _ => EmbeddingFingerprint::external(normalized.len()),
+                };
+                (normalized, fp)
+            }
+            None => (
+                hash_ngram_embed(&input.content, DEFAULT_EMBEDDING_DIM),
+                EmbeddingFingerprint::hash_ngram(DEFAULT_EMBEDDING_DIM),
+            ),
+        },
+        None => (
+            hash_ngram_embed(&input.content, DEFAULT_EMBEDDING_DIM),
+            EmbeddingFingerprint::hash_ngram(DEFAULT_EMBEDDING_DIM),
+        ),
     };
     let emb_blob = encode_f32_blob(&embedding);
     let binary_vec = encode_binary_sign_vector(&embedding);
+    let emb_dim_i64 = i64::try_from(resolved_fp.dimensions).unwrap_or(0);
 
     let content_digest = ContentDigest::sha256_of(input.content.as_bytes());
     let blob_bytes = recalled_text.unwrap_or(&input.content).as_bytes();
@@ -107,8 +132,9 @@ pub(crate) fn insert_episode_tx(
         "INSERT INTO episodic_memory
             (id, scope_key, content, tier, importance, created_at_ms, last_accessed_ms,
              access_count, embedding_blob, binary_vec, forgotten, invalidated, placement,
-             content_digest, blob_ref, metadata_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 0, ?7, ?8, 0, 0, ?9, ?10, ?11, ?12)",
+             content_digest, blob_ref, metadata_json,
+             embedding_provider, embedding_model, embedding_dim, embedding_fingerprint)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 0, ?7, ?8, 0, 0, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             id,
             input.scope_key,
@@ -122,6 +148,10 @@ pub(crate) fn insert_episode_tx(
             content_digest.as_hex(),
             blob_ref.as_str(),
             metadata_json,
+            resolved_fp.provider_id,
+            resolved_fp.model_id,
+            emb_dim_i64,
+            resolved_fp.fingerprint_sha256,
         ],
     )?;
     tx.execute(
@@ -151,6 +181,90 @@ pub(crate) fn insert_episode_tx(
         blob_ref,
         metadata: input.metadata,
     })
+}
+
+/// Update an existing episode's persisted embedding vector and fingerprint inside a transaction.
+pub(crate) fn update_episode_embedding_tx(
+    tx: &Transaction<'_>,
+    episode_id: &str,
+    embedding: &[f32],
+    fingerprint: &EmbeddingFingerprint,
+) -> Result<bool, MnemopiError> {
+    let emb_blob = encode_f32_blob(embedding);
+    let binary_vec = encode_binary_sign_vector(embedding);
+    let dim_i64 = i64::try_from(fingerprint.dimensions).unwrap_or(0);
+    let changed = tx.execute(
+        "UPDATE episodic_memory
+         SET embedding_blob = ?1,
+             binary_vec = ?2,
+             embedding_provider = ?3,
+             embedding_model = ?4,
+             embedding_dim = ?5,
+             embedding_fingerprint = ?6
+         WHERE id = ?7",
+        params![
+            emb_blob,
+            binary_vec,
+            fingerprint.provider_id,
+            fingerprint.model_id,
+            dim_i64,
+            fingerprint.fingerprint_sha256,
+            episode_id,
+        ],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Read the active persisted [`EmbeddingFingerprint`] from `embedding_metadata`, if recorded.
+pub(crate) fn read_active_embedding_fingerprint(
+    conn: &Connection,
+) -> Result<Option<EmbeddingFingerprint>, MnemopiError> {
+    let row: Option<(String, String, i64, String)> = conn
+        .query_row(
+            "SELECT provider_id, model_id, dimensions, fingerprint_sha256
+             FROM embedding_metadata
+             WHERE singleton_key = 'active'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    Ok(row.map(
+        |(provider_id, model_id, dim_i64, fingerprint_sha256)| EmbeddingFingerprint {
+            provider_id,
+            model_id,
+            dimensions: usize::try_from(dim_i64).unwrap_or(0),
+            fingerprint_sha256,
+        },
+    ))
+}
+
+/// Persist the active [`EmbeddingFingerprint`] in `embedding_metadata` inside a transaction.
+pub(crate) fn write_active_embedding_fingerprint_tx(
+    tx: &Transaction<'_>,
+    fingerprint: &EmbeddingFingerprint,
+    updated_at_ms: u64,
+) -> Result<(), MnemopiError> {
+    let dim_i64 = i64::try_from(fingerprint.dimensions).unwrap_or(0);
+    let ts_i64 = u64_to_i64(updated_at_ms, "updated_at_ms")?;
+    tx.execute(
+        "INSERT INTO embedding_metadata
+            (singleton_key, provider_id, model_id, dimensions, fingerprint_sha256, updated_at_ms)
+         VALUES ('active', ?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(singleton_key) DO UPDATE SET
+             provider_id = excluded.provider_id,
+             model_id = excluded.model_id,
+             dimensions = excluded.dimensions,
+             fingerprint_sha256 = excluded.fingerprint_sha256,
+             updated_at_ms = excluded.updated_at_ms",
+        params![
+            fingerprint.provider_id,
+            fingerprint.model_id,
+            dim_i64,
+            fingerprint.fingerprint_sha256,
+            ts_i64,
+        ],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn get_episode_conn(
