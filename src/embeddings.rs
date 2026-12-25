@@ -213,10 +213,7 @@ pub fn validate_and_normalize_embedding(
 
 /// Race an async operation against cooperative cancellation, dropping `fut` immediately
 /// when `cancel` fires instead of waiting for network or daemon timeouts.
-pub(super) async fn race_with_cancel<T>(
-    fut: impl Future<Output = T>,
-    cancel: &CancelSignal,
-) -> Option<T> {
+async fn race_with_cancel<T>(fut: impl Future<Output = T>, cancel: &CancelSignal) -> Option<T> {
     if cancel.is_cancelled() {
         return None;
     }

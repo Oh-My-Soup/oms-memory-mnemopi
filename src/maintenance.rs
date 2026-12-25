@@ -224,6 +224,15 @@ pub enum MemoryMaintenanceOp {
     },
     Stats,
     Diagnose,
+    /// Inspect pending consolidation and embedding re-index queues.
+    ///
+    /// - `(Some(project_scope), visibility)` inspects only the scope(s) resolved for
+    ///   `(project_scope, visibility)`.
+    /// - `(None, MemoryVisibilityScope::Global)` inspects strictly
+    ///   [`ExecutionContextScope::UserGlobal`] (`"user:global"`).
+    /// - `(None, MemoryVisibilityScope::Project)` fails closed with
+    ///   [`MnemopiError::InvalidArgument`].
+    /// - `(None, MemoryVisibilityScope::Combined)` runs an explicit unfiltered database-wide scan.
     QueueStatus {
         project_scope: Option<ExecutionContextScope>,
         visibility: MemoryVisibilityScope,

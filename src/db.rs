@@ -11,6 +11,7 @@ mod scope;
 mod store;
 mod text;
 
+pub(crate) use embedding::deterministic_unit_vector;
 pub use embedding::{
     DEFAULT_EMBEDDING_DIM, EmbeddingFingerprint, HASH_NGRAM_PROVIDER_ID, binary_hamming_similarity,
     cosine_similarity, decode_f32_blob, encode_binary_sign_vector, encode_f32_blob,

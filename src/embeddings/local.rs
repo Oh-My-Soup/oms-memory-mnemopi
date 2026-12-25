@@ -37,7 +37,9 @@ use super::{
     openai::{parse_openai_embeddings_response_with_broker, scrub_broker_error},
     race_with_cancel, validate_and_normalize_embedding,
 };
-use crate::db::{MnemopiError, MnemopiStore, normalize_vector, tokenize_words};
+use crate::db::{
+    MnemopiError, MnemopiStore, deterministic_unit_vector, normalize_vector, tokenize_words,
+};
 
 /// Default vector dimensionality for the offline [`TfIdfDenseProjector`].
 pub const DEFAULT_LOCAL_DENSE_DIM: usize = 256;
@@ -277,15 +279,23 @@ impl TfIdfDenseProjector {
             project_rademacher(&mut accum, b"c3:", trigram.as_bytes(), weight);
         }
 
-        if unigram_tf.is_empty() && bigram_tf.is_empty() && char_trigram_tf.is_empty() {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                project_rademacher(&mut accum, b"raw:", trimmed.as_bytes(), 1.0);
-            }
+        let trimmed = text.trim();
+        if unigram_tf.is_empty()
+            && bigram_tf.is_empty()
+            && char_trigram_tf.is_empty()
+            && !trimmed.is_empty()
+        {
+            project_rademacher(&mut accum, b"raw:", trimmed.as_bytes(), 1.0);
         }
 
         let as_f32: Vec<f32> = accum.into_iter().map(|val| val as f32).collect();
-        normalize_vector(&as_f32).unwrap_or(as_f32)
+        normalize_vector(&as_f32).unwrap_or_else(|| {
+            if trimmed.is_empty() {
+                as_f32
+            } else {
+                deterministic_unit_vector(trimmed, dim)
+            }
+        })
     }
 }
 
@@ -897,5 +907,45 @@ mod tests {
         assert!(validate_loopback_endpoint("http://user:pass@127.0.0.1:8080/embed").is_err());
         assert!(validate_loopback_endpoint("http://127.0.0.1:8080/embed?key=secret").is_err());
         assert!(validate_loopback_endpoint("http://127.0.0.1:8080/embed#fragment").is_err());
+    }
+
+    #[test]
+    fn tfidf_dense_projector_produces_unit_vectors_even_when_rademacher_buckets_cancel() {
+        let projector = TfIdfDenseProjector::new(MIN_LOCAL_DENSE_DIM).unwrap();
+        for sample in ["👍", "...", "???", ":)", "{}"] {
+            let projected = projector.project_text(sample);
+            let validated = validate_and_normalize_embedding(&projected, MIN_LOCAL_DENSE_DIM)
+                .expect("symbol input must produce finite unit-norm vector");
+            assert_eq!(validated.len(), MIN_LOCAL_DENSE_DIM);
+        }
+
+        // Verify a real Rademacher bucket cancellation on symbol-only text at minimum dimension
+        // still falls back to a deterministic unit vector.
+        let alphabet = ['!', '@', '#', '$', '%', '^', '&', '*'];
+        let mut found_cancellation = false;
+        for idx in 0..20_000_usize {
+            let mut val = idx;
+            let mut candidate = String::with_capacity(8);
+            for _ in 0..6 {
+                candidate.push(alphabet[val % alphabet.len()]);
+                val /= alphabet.len();
+            }
+            let mut accum = vec![0.0_f64; MIN_LOCAL_DENSE_DIM];
+            project_rademacher(&mut accum, b"raw:", candidate.as_bytes(), 1.0);
+            if accum.iter().all(|&coord| coord == 0.0) {
+                found_cancellation = true;
+                let projected = projector.project_text(&candidate);
+                assert_eq!(
+                    projected,
+                    deterministic_unit_vector(&candidate, MIN_LOCAL_DENSE_DIM)
+                );
+                assert!(validate_and_normalize_embedding(&projected, MIN_LOCAL_DENSE_DIM).is_ok());
+                break;
+            }
+        }
+        assert!(
+            found_cancellation,
+            "expected to exercise real Rademacher cancellation at minimum dimension"
+        );
     }
 }

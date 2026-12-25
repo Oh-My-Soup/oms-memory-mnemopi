@@ -14,7 +14,9 @@ use super::{
 use crate::{
     MnemopiMemorySystem,
     beliefs::{BeliefLedger, BeliefRecord, EpisodeBeliefStatus},
-    db::{EXCHANGE_TIER, MnemopiError, decode_f32_blob, read_active_embedding_fingerprint},
+    db::{
+        EXCHANGE_TIER, MnemopiError, decode_f32_blob, read_active_embedding_fingerprint, scope_key,
+    },
     lifecycle::MemoryVisibilityScope,
     rewards::RewardLedger,
     tools::{MAX_PREVIEW_BYTES, truncate_utf8_bytes},
@@ -595,6 +597,21 @@ impl MnemopiMemorySystem {
 
     /// `/memory queue_status`: inspect pending unconsolidated working memory items and stale
     /// embedding vectors awaiting `sync` or `rebuild_embeddings`.
+    ///
+    /// Scope isolation semantics:
+    /// - `(Some(project_scope), visibility)`: inspects only the scope(s) resolved for
+    ///   `(project_scope, visibility)` (strictly isolated from sibling project workspaces).
+    /// - `(None, MemoryVisibilityScope::Global)`: inspects strictly
+    ///   [`ExecutionContextScope::UserGlobal`] (`"user:global"`) without exposing any private
+    ///   project workspace.
+    /// - `(None, MemoryVisibilityScope::Project)`: fails closed with
+    ///   [`MnemopiError::InvalidArgument`] because a project-scoped query requires an explicit
+    ///   `project_scope`.
+    /// - `(None, MemoryVisibilityScope::Combined)`: explicit database-wide unfiltered scan
+    ///   across all scopes; `pending_by_scope` is bounded to the first [`MAX_QUEUE_SCOPES`]
+    ///   scopes in ascending order while `pending_working_items`,
+    ///   `oldest_pending_created_at_ms`, and `stale_embedding_episodes` reflect the full
+    ///   database.
     pub fn queue_status(
         &self,
         project_scope: Option<&ExecutionContextScope>,
@@ -602,16 +619,28 @@ impl MnemopiMemorySystem {
     ) -> Result<MemoryQueueStatus, MnemopiError> {
         let active_fp = self.embedding_provider.fingerprint();
         let active_dim_i64 = i64::try_from(active_fp.dimensions).unwrap_or(0);
-        let scope_filter_keys: Option<Vec<String>> = project_scope.map(|ps| {
-            visibility
-                .resolve_read_targets(ps)
-                .into_iter()
-                .map(|(_, skey)| skey)
-                .collect()
-        });
+        let scope_filter_keys: Option<Vec<String>> = match (project_scope, visibility) {
+            (Some(ps), vis) => Some(
+                vis.resolve_read_targets(ps)
+                    .into_iter()
+                    .map(|(_, skey)| skey)
+                    .collect(),
+            ),
+            (None, MemoryVisibilityScope::Global) => {
+                Some(vec![scope_key(&ExecutionContextScope::UserGlobal)])
+            }
+            (None, MemoryVisibilityScope::Project) => {
+                return Err(MnemopiError::InvalidArgument(
+                    "queue_status requires project_scope when visibility is MemoryVisibilityScope::Project"
+                        .to_owned(),
+                ));
+            }
+            (None, MemoryVisibilityScope::Combined) => None,
+        };
 
-        let conn = self.store.lock()?;
-        let stored_fp = read_active_embedding_fingerprint(&conn)?;
+        let mut conn = self.store.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let stored_fp = read_active_embedding_fingerprint(&tx)?;
 
         let mut pending_by_scope = BTreeMap::new();
         let mut pending_working_items = 0_usize;
@@ -620,7 +649,7 @@ impl MnemopiMemorySystem {
 
         if let Some(keys) = scope_filter_keys {
             for skey in keys {
-                let (cnt_i64, oldest_opt): (i64, Option<i64>) = conn.query_row(
+                let (cnt_i64, oldest_opt): (i64, Option<i64>) = tx.query_row(
                     "SELECT COUNT(*), MIN(created_at_ms)
                      FROM working_memory
                      WHERE scope_key = ?1 AND consolidated = 0",
@@ -640,7 +669,7 @@ impl MnemopiMemorySystem {
                     });
                 }
 
-                let stale_i64: i64 = conn.query_row(
+                let stale_i64: i64 = tx.query_row(
                     "SELECT COUNT(*)
                      FROM episodic_memory
                      WHERE scope_key = ?1
@@ -655,41 +684,36 @@ impl MnemopiMemorySystem {
             }
         } else {
             let cap = i64::try_from(MAX_QUEUE_SCOPES).unwrap_or(256);
-            let mut stmt = conn.prepare(
-                "SELECT scope_key, COUNT(*), MIN(created_at_ms)
-                 FROM working_memory
-                 WHERE consolidated = 0
-                 GROUP BY scope_key
-                 ORDER BY scope_key ASC
-                 LIMIT ?1",
-            )?;
-            let rows = stmt.query_map([cap], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, Option<i64>>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (skey, cnt_i64, oldest_opt) = row?;
-                let cnt = usize::try_from(cnt_i64).unwrap_or(0);
-                pending_by_scope.insert(skey, cnt);
-                if let Some(oldest_i64) = oldest_opt {
-                    let oldest_u64 = u64::try_from(oldest_i64).unwrap_or(0);
-                    oldest_pending_created_at_ms = Some(match oldest_pending_created_at_ms {
-                        Some(prev) => prev.min(oldest_u64),
-                        None => oldest_u64,
-                    });
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT scope_key, COUNT(*)
+                     FROM working_memory
+                     WHERE consolidated = 0
+                     GROUP BY scope_key
+                     ORDER BY scope_key ASC
+                     LIMIT ?1",
+                )?;
+                let rows = stmt.query_map([cap], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?;
+                for row in rows {
+                    let (skey, cnt_i64) = row?;
+                    let cnt = usize::try_from(cnt_i64).unwrap_or(0);
+                    pending_by_scope.insert(skey, cnt);
                 }
             }
-            let total_pending_i64: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM working_memory WHERE consolidated = 0",
+            let (total_pending_i64, oldest_opt): (i64, Option<i64>) = tx.query_row(
+                "SELECT COUNT(*), MIN(created_at_ms)
+                 FROM working_memory
+                 WHERE consolidated = 0",
                 [],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             pending_working_items = usize::try_from(total_pending_i64).unwrap_or(0);
+            oldest_pending_created_at_ms =
+                oldest_opt.map(|oldest_i64| u64::try_from(oldest_i64).unwrap_or(0));
 
-            let stale_i64: i64 = conn.query_row(
+            let stale_i64: i64 = tx.query_row(
                 "SELECT COUNT(*)
                  FROM episodic_memory
                  WHERE forgotten = 0
@@ -700,6 +724,8 @@ impl MnemopiMemorySystem {
             )?;
             stale_embedding_episodes = usize::try_from(stale_i64).unwrap_or(0);
         }
+
+        tx.commit()?;
 
         let rebuild_recommended =
             stale_embedding_episodes > 0 || stored_fp.as_ref().is_some_and(|fp| fp != &active_fp);
