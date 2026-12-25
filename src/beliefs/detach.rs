@@ -35,14 +35,15 @@ impl BeliefLedger {
     /// has surviving supporting episodes, deleting rows with none left, and reactivating any live
     /// belief previously replaced by a deleted belief when no other active belief exists for that
     /// claim slot.
+    ///
+    /// Episode ids are unique across scopes, so the rows of every scope are searched.
     pub(crate) fn remove_episodes_tx(
         tx: &Transaction<'_>,
-        scope_key: Option<&str>,
         episode_ids: &[String],
     ) -> Result<(), MnemopiError> {
         detach_episodes_tx(
             tx,
-            scope_key,
+            None,
             episode_ids,
             None,
             None,
@@ -90,17 +91,16 @@ impl BeliefLedger {
         )
     }
 
-    /// Detach an invalidated episode from every referencing belief row in `scope_key`, superseding
-    /// an active belief only once no surviving supporting episodes remain.
+    /// Detach an invalidated episode from every referencing belief row, superseding an active
+    /// belief only once no surviving supporting episodes remain.
     pub(crate) fn invalidate_episode_tx(
         tx: &Transaction<'_>,
-        scope_key: &str,
         episode_id: &str,
     ) -> Result<(), MnemopiError> {
         let episode_id = episode_id.to_owned();
         detach_episodes_tx(
             tx,
-            Some(scope_key),
+            None,
             slice::from_ref(&episode_id),
             None,
             None,

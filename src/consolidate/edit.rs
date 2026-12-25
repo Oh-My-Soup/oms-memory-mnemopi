@@ -392,11 +392,7 @@ pub(crate) fn update_episode_tx(
     )?;
 
     if content_changed {
-        BeliefLedger::remove_episodes_tx(
-            tx,
-            Some(&existing.scope_key),
-            slice::from_ref(&existing.id),
-        )?;
+        BeliefLedger::remove_episodes_tx(tx, slice::from_ref(&existing.id))?;
         tx.execute(
             "DELETE FROM facts WHERE episode_id = ?1",
             params![existing.id],
@@ -432,7 +428,7 @@ pub(crate) fn forget_episode_tx(
         params![meta_json, existing.id],
     )?;
     purge_episode_derived_indexes_tx(tx, &existing.id)?;
-    BeliefLedger::remove_episodes_tx(tx, Some(&existing.scope_key), slice::from_ref(&existing.id))?;
+    BeliefLedger::remove_episodes_tx(tx, slice::from_ref(&existing.id))?;
     Ok(())
 }
 
@@ -450,6 +446,6 @@ pub(crate) fn invalidate_episode_tx(
         params![meta_json, existing.id],
     )?;
     purge_episode_derived_indexes_tx(tx, &existing.id)?;
-    BeliefLedger::invalidate_episode_tx(tx, &existing.scope_key, &existing.id)?;
+    BeliefLedger::invalidate_episode_tx(tx, &existing.id)?;
     Ok(())
 }

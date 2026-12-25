@@ -362,7 +362,7 @@ fn remove_retained_tx(tx: &Transaction<'_>, keys: &[String]) -> Result<(), Mnemo
             params![ids_json],
         )?;
     }
-    BeliefLedger::remove_episodes_tx(tx, None, &ids)?;
+    BeliefLedger::remove_episodes_tx(tx, &ids)?;
     let mut blobs_by_scope: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (key, id) in keys.iter().zip(&ids) {
         let blob: Option<(String, String)> = tx

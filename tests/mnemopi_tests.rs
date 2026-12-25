@@ -2230,6 +2230,55 @@ fn forgetting_a_confirming_episode_keeps_shared_belief_and_contradiction_suppres
     );
 }
 
+/// A belief can cite an episode of another scope, and must not outlive that episode's support.
+#[test]
+fn removing_an_episode_updates_beliefs_that_cite_it_from_another_scope() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let source = scope_key(&test_scope("cross-scope-source"));
+    let citing = scope_key(&test_scope("cross-scope-citing"));
+    let forgotten = mem
+        .insert_episode(NewEpisodeInput::new(&source, "Production DB is MySQL"))
+        .expect("insert forgotten");
+    let invalidated = mem
+        .insert_episode(NewEpisodeInput::new(&source, "Cache engine is Redis"))
+        .expect("insert invalidated");
+    mem.observe_belief(BeliefObservation::new(
+        &citing,
+        "db:engine",
+        "MySQL",
+        &forgotten.id,
+    ))
+    .expect("cite forgotten");
+    let cache_belief = mem
+        .observe_belief(BeliefObservation::new(
+            &citing,
+            "cache:engine",
+            "Redis",
+            &invalidated.id,
+        ))
+        .expect("cite invalidated")
+        .belief;
+
+    mem.edit_memory(MemoryEditOp::Forget {
+        episode_id: forgotten.id,
+    })
+    .expect("forget");
+    mem.edit_memory(MemoryEditOp::Invalidate {
+        episode_id: invalidated.id,
+        reason: "cache replaced".to_owned(),
+    })
+    .expect("invalidate");
+
+    let beliefs = mem.list_beliefs(&citing).expect("list beliefs");
+    assert_eq!(
+        beliefs.len(),
+        1,
+        "the forgotten claim must be gone: {beliefs:?}"
+    );
+    assert_eq!(beliefs[0].belief_id, cache_belief.belief_id);
+    assert_eq!(beliefs[0].status, BeliefStatus::Superseded);
+}
+
 /// Invalidating one supporting episode detaches it while other support remains, and supersedes
 /// the active belief once all supporting episodes have been invalidated (in either order).
 #[test]
