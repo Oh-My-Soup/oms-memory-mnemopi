@@ -19,11 +19,12 @@ use super::{
         map_episode_row, now_unix_ms, u64_to_i64,
     },
     schema::{
-        configure_and_init_schema, harden_sqlite_db_files, prepare_private_sqlite_file,
-        truncate_wal,
+        configure_and_init_schema, harden_sqlite_db_files, merge_fts_index_tx,
+        prepare_private_sqlite_file, truncate_wal,
     },
     scope::scope_key,
 };
+use crate::beliefs::BeliefLedger;
 
 /// Thread-safe SQLite WAL + FTS5 backing store for `oms-memory-mnemopi`.
 #[derive(Clone)]
@@ -308,6 +309,12 @@ impl MnemopiStore {
             "DELETE FROM belief_ledger WHERE scope_key = ?1",
             params![skey],
         )?;
+        // Beliefs of other scopes can cite episodes of this one.
+        let episode_ids: Vec<String> = tx
+            .prepare("SELECT id FROM episodic_memory WHERE scope_key = ?1")?
+            .query_map(params![skey], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        BeliefLedger::remove_episodes_tx(&tx, &episode_ids)?;
         tx.execute("DELETE FROM triples WHERE scope_key = ?1", params![skey])?;
         tx.execute("DELETE FROM facts WHERE scope_key = ?1", params![skey])?;
         tx.execute(
@@ -351,11 +358,7 @@ impl MnemopiStore {
                  SET erased_at_ms = MAX(scope_erasures.erased_at_ms, excluded.erased_at_ms)",
             params![skey, now_i64],
         )?;
-        // FTS5 only marks deleted entries. Merging the index removes their words.
-        tx.execute(
-            "INSERT INTO fts_episodes (fts_episodes) VALUES ('optimize')",
-            [],
-        )?;
+        merge_fts_index_tx(&tx)?;
 
         tx.commit()?;
         truncate_wal(&conn)

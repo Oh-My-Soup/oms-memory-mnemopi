@@ -21,8 +21,10 @@ pub mod consolidate;
 pub mod db;
 pub mod recall;
 pub mod rewards;
+pub mod tools;
+pub mod uri;
 
-use std::path::Path;
+use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 use async_trait::async_trait;
 pub use beliefs::{
@@ -46,7 +48,7 @@ use oms_contracts::{
     ModuleIdentity, ModuleTransport, PromptContribution, PromptRegion, PublisherId,
     RetentionRecord, SessionId, StoreTrustRootId, TargetTriple, TrustClass,
 };
-use oms_sdk::{MemorySystem, SdkError};
+use oms_sdk::{MemorySystem, SdkError, Tool};
 pub use recall::{
     DEFAULT_MMR_LAMBDA, DEFAULT_NEAR_DUPLICATE_JACCARD, DEFAULT_TEMPORAL_DECAY_DAYS,
     GRAPH_VOICE_MAX_DEPTH, GRAPH_VOICE_MAX_FRONTIER, POLYPHONIC_RRF_K, PolyphonicVoice, RecallHit,
@@ -58,11 +60,21 @@ pub use rewards::{
     wilson_lower_bound, wilson_upper_bound,
 };
 use semver::Version;
+pub use tools::{
+    EpisodeId, MEMORY_EDIT_TOOL_ID, MEMORY_RECALL_TOOL_ID, MEMORY_REFLECT_TOOL_ID,
+    MEMORY_RETAIN_TOOL_ID, MemoryAuditAction, MemoryAuditEntry, MemoryEditTool, MemoryRecallTool,
+    MemoryRedactor, MemoryReflectTool, MemoryRetainTool, MemoryScope, MemoryScopeFilter,
+    MemoryToolScopes, mnemopi_tools,
+};
+pub use uri::{
+    MEMORY_URI_SCHEME, MemoryUri, MemoryUriEntry, MemoryUriResource, parse_memory_uri,
+    resolve_memory_uri,
+};
 
-use crate::recall::recall_with_few_exchanges;
+use crate::recall::{Exchanges, RecallFilter, recall_with_exchanges_filtered};
 
 /// Messages of earlier sessions that one prompt gets. Each has at most 2 KiB.
-const MAX_RECALLED_EXCHANGES: usize = 5;
+const MAX_RECALLED_EXCHANGES: NonZeroUsize = NonZeroUsize::MIN.saturating_add(4);
 
 /// Target triple of this build. Cargo only tells it to build scripts, and a crate with one needs an
 /// extra approval in a static profile.
@@ -174,6 +186,11 @@ impl MnemopiMemorySystem {
     /// Borrow the underlying [`MnemopiStore`].
     pub fn store(&self) -> &MnemopiStore {
         &self.store
+    }
+
+    /// Build the suite of agent-callable [`oms_sdk::Tool`] wrappers backed by this memory system.
+    pub fn tools(&self, scopes: MemoryToolScopes, redactor: MemoryRedactor) -> Vec<Arc<dyn Tool>> {
+        mnemopi_tools(self.store.clone(), scopes, redactor)
     }
 
     /// Stage an item in `working_memory` awaiting consolidation.
@@ -380,7 +397,14 @@ impl MnemopiMemorySystem {
         };
         let hits = {
             let mut conn = self.store.lock()?;
-            recall_with_few_exchanges(&mut conn, &skey, query, &options, MAX_RECALLED_EXCHANGES)?
+            recall_with_exchanges_filtered(
+                &mut conn,
+                &skey,
+                query,
+                &options,
+                Exchanges::AtMost(MAX_RECALLED_EXCHANGES),
+                &RecallFilter::default(),
+            )?
         };
 
         let mut contributions = Vec::with_capacity(hits.len());

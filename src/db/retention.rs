@@ -170,20 +170,38 @@ impl MnemopiStore {
         }
 
         // Session IDs start again when the session database is replaced, so a known key can name
-        // another exchange. It is stored under a key of its own.
+        // another exchange. It is stored under a key of its own. An exchange that was forgotten can
+        // lack a log entry, because older builds deleted that alone.
         let known_ref: Option<String> = tx
             .query_row(
-                "SELECT payload_ref FROM retention_log WHERE idempotency_key = ?1",
-                params![record.idempotency_key.as_str()],
+                "SELECT payload_ref FROM retention_log WHERE idempotency_key = ?1
+                 UNION ALL
+                 SELECT json_extract(metadata_json, '$.payload_ref') FROM episodic_memory
+                 WHERE id = ?2 AND forgotten = 1
+                 LIMIT 1",
+                params![
+                    record.idempotency_key.as_str(),
+                    episode_id(record.idempotency_key.as_str()),
+                ],
                 |row| row.get(0),
             )
-            .optional()?;
+            .optional()?
+            .flatten();
         let stored_key = match known_ref {
             Some(known) if known != payload_ref => {
                 format!("{}#{payload_ref}", record.idempotency_key)
             }
             _ => record.idempotency_key.as_str().to_owned(),
         };
+
+        let is_forgotten: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM episodic_memory WHERE id = ?1 AND forgotten = 1)",
+            params![episode_id(&stored_key)],
+            |row| row.get(0),
+        )?;
+        if is_forgotten {
+            return Ok(false);
+        }
 
         // Older builds deleted the log entry of a message but not its episode, which has the ID
         // that the new one needs.
@@ -300,7 +318,8 @@ fn episode_id(stored_key: &str) -> String {
     format!("ep_{stored_key}")
 }
 
-/// Remove the oldest retained messages of a scope, so that `max_records` stay.
+/// Remove the oldest retained messages of a scope, so that `max_records` stay. The empty entries of
+/// forgotten ones stay too, because they keep these messages from being stored again.
 fn prune_retained_tx(
     tx: &Transaction<'_>,
     skey: &str,
@@ -308,13 +327,22 @@ fn prune_retained_tx(
 ) -> Result<(), MnemopiError> {
     let expired: Vec<String> = {
         let mut stmt = tx.prepare(
-            "SELECT idempotency_key FROM retention_log
-             WHERE scope_key = ?1
-             ORDER BY retained_at_ms DESC, rowid DESC
-             LIMIT -1 OFFSET ?2",
+            "SELECT idempotency_key FROM (
+                 SELECT idempotency_key FROM retention_log
+                 WHERE scope_key = ?1
+                 ORDER BY retained_at_ms DESC, rowid DESC
+                 LIMIT -1 OFFSET ?2
+             )
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM episodic_memory WHERE id = ?3 || idempotency_key AND forgotten = 1
+             )",
         )?;
         let rows = stmt.query_map(
-            params![skey, i64::try_from(max_records).unwrap_or(i64::MAX)],
+            params![
+                skey,
+                i64::try_from(max_records).unwrap_or(i64::MAX),
+                episode_id(""),
+            ],
             |row| row.get::<_, String>(0),
         )?;
         rows.collect::<Result<_, _>>()?
@@ -385,7 +413,9 @@ fn remove_retained_tx(tx: &Transaction<'_>, keys: &[String]) -> Result<(), Mnemo
             "DELETE FROM contribution_blobs
              WHERE scope_key = ?1
                AND blob_ref IN (SELECT value FROM json_each(?2))
-               AND blob_ref NOT IN (SELECT blob_ref FROM episodic_memory WHERE scope_key = ?1)",
+               AND blob_ref NOT IN (
+                   SELECT blob_ref FROM episodic_memory WHERE scope_key = ?1 AND forgotten = 0
+               )",
             params![skey, serde_json::to_string(&blob_refs)?],
         )?;
     }
@@ -397,6 +427,7 @@ mod tests {
     use oms_contracts::{BlobRef, BranchId, ModuleId, RetentionStatus};
 
     use super::*;
+    use crate::consolidate::{MemoryEditOp, edit_memory};
 
     #[test]
     fn a_long_message_is_cut_between_characters() {
@@ -480,6 +511,40 @@ mod tests {
             !store
                 .is_retained(&IdempotencyKey::new("ret:1").unwrap())
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn pruning_does_not_let_a_forgotten_message_come_back() {
+        let store = MnemopiStore::open_in_memory().unwrap();
+        let scope = ExecutionContextScope::UserGlobal;
+        for entry_id in 1..=3_u64 {
+            retain(&store, entry_id, &scope);
+        }
+        edit_memory(
+            &mut store.lock().unwrap(),
+            MemoryEditOp::Forget {
+                episode_id: episode_id("ret:1"),
+            },
+        )
+        .unwrap();
+
+        prune(&store, &scope, 1);
+        let is_kept = |key: &str| {
+            store
+                .is_retained(&IdempotencyKey::new(key).unwrap())
+                .unwrap()
+        };
+        assert_eq!(
+            (is_kept("ret:1"), is_kept("ret:2"), is_kept("ret:3")),
+            (true, false, true)
+        );
+        assert!(
+            store
+                .get_episode(&episode_id("ret:1"))
+                .unwrap()
+                .unwrap()
+                .forgotten
         );
     }
 

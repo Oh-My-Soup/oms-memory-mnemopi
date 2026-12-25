@@ -1,10 +1,9 @@
 //! Belief ledger, contradiction detection, surprise scoring, and episode belief
 //! projection (parity with `mnemopi/src/core/beliefs.ts`).
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    slice,
-};
+mod detach;
+
+use std::collections::BTreeMap;
 
 use oms_mnemopi_kernel::{
     BeliefEpoch as KernelBeliefEpoch, BeliefId as KernelBeliefId,
@@ -206,18 +205,7 @@ pub struct BeliefObserveOutcome {
     pub surprise_score: f64,
 }
 
-/// How [`BeliefLedger::detach_episodes_tx`] handles a belief row whose last supporting episode is
-/// removed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EpisodeRemovalMode {
-    /// Delete the row once no supporting episodes remain (used by `Forget` and retention removal).
-    DeleteIfEmpty,
-    /// Transition an `Active` row to `Superseded` once no supporting episodes remain (used by
-    /// `Invalidate`).
-    SupersedeActiveIfEmpty,
-}
-
-fn parse_supporting_episodes(
+pub(super) fn parse_supporting_episodes(
     belief_id: &str,
     supporting_json: &str,
 ) -> Result<Vec<String>, MnemopiError> {
@@ -226,88 +214,6 @@ fn parse_supporting_episodes(
             "corrupt supporting episodes for belief `{belief_id}`: {error}"
         ))
     })
-}
-
-/// The columns of a `belief_ledger` row that name its supporting episodes.
-struct BeliefSupport {
-    belief_id: String,
-    episode_id: String,
-    supporting_json: String,
-    status: String,
-}
-
-impl BeliefSupport {
-    /// The supporting episodes that are not `removed`, with the primary episode among them.
-    fn surviving_episodes(&self, removed: &BTreeSet<&str>) -> Result<Vec<String>, MnemopiError> {
-        let mut episodes = parse_supporting_episodes(&self.belief_id, &self.supporting_json)?;
-        episodes.push(self.episode_id.clone());
-
-        let mut surviving = Vec::with_capacity(episodes.len());
-        for episode_id in episodes {
-            if !removed.contains(episode_id.as_str()) && !surviving.contains(&episode_id) {
-                surviving.push(episode_id);
-            }
-        }
-        Ok(surviving)
-    }
-
-    /// Delete or supersede a belief that no episode supports any more.
-    fn resolve_unsupported_tx(
-        &self,
-        tx: &Transaction<'_>,
-        mode: EpisodeRemovalMode,
-    ) -> Result<(), MnemopiError> {
-        if mode == EpisodeRemovalMode::DeleteIfEmpty {
-            tx.execute(
-                "DELETE FROM belief_ledger WHERE belief_id = ?1",
-                params![self.belief_id],
-            )?;
-            return Ok(());
-        }
-
-        let status = match BeliefStatus::parse(&self.status)? {
-            BeliefStatus::Active => BeliefStatus::Superseded.as_str(),
-            _ => self.status.as_str(),
-        };
-        tx.execute(
-            "UPDATE belief_ledger
-             SET status = ?1, supporting_episodes_json = '[]'
-             WHERE belief_id = ?2",
-            params![status, self.belief_id],
-        )?;
-        Ok(())
-    }
-}
-
-/// Every belief row that has one of `episode_ids` as its primary or a supporting episode.
-fn select_supported_tx(
-    tx: &Transaction<'_>,
-    episode_ids: &[String],
-) -> Result<Vec<BeliefSupport>, MnemopiError> {
-    let mut stmt = tx.prepare(
-        "SELECT belief_id, episode_id, supporting_episodes_json, status
-         FROM belief_ledger
-         WHERE episode_id IN (SELECT value FROM json_each(?1))
-            OR (
-                supporting_episodes_json != '[]'
-                AND json_valid(supporting_episodes_json)
-                AND json_type(supporting_episodes_json) = 'array'
-                AND EXISTS (
-                    SELECT 1
-                    FROM json_each(supporting_episodes_json)
-                    WHERE value IN (SELECT value FROM json_each(?1))
-                )
-            )",
-    )?;
-    let rows = stmt.query_map(params![serde_json::to_string(episode_ids)?], |row| {
-        Ok(BeliefSupport {
-            belief_id: row.get(0)?,
-            episode_id: row.get(1)?,
-            supporting_json: row.get(2)?,
-            status: row.get(3)?,
-        })
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// Stateless operations over the SQLite `belief_ledger` table.
@@ -551,6 +457,21 @@ impl BeliefLedger {
             }
             let supporting_json = serde_json::to_string(&supporting)?;
 
+            // Preserve the authority and evidence digest of the stronger observation so a weaker
+            // confirmation (for example `memory_retain` repeating a user-consolidated claim)
+            // never downgrades authority or strips an existing digest.
+            let prev_rel = prev.authority.reliability(!prev.evidence_digest.is_empty());
+            let use_new_provenance = rel > prev_rel
+                || ((rel - prev_rel).abs() <= f64::EPSILON
+                    && prev.evidence_digest.is_empty()
+                    && !obs.evidence_digest.is_empty());
+            let (kept_authority, kept_digest) = if use_new_provenance {
+                (obs.authority, obs.evidence_digest)
+            } else {
+                (prev.authority, prev.evidence_digest.clone())
+            };
+            let kept_is_correction = prev.is_correction || obs.is_correction;
+
             // Reinforce the existing active row in place (preserving single-active invariant).
             tx.execute(
                 "UPDATE belief_ledger
@@ -565,12 +486,12 @@ impl BeliefLedger {
                      superseded_by = NULL
                  WHERE belief_id = ?8",
                 params![
-                    obs.evidence_digest,
+                    kept_digest,
                     obs.episode_id,
                     supporting_json,
                     new_confidence,
-                    obs.authority.as_str(),
-                    i64::from(obs.is_correction),
+                    kept_authority.as_str(),
+                    i64::from(kept_is_correction),
                     updated_created_i64,
                     prev.belief_id,
                 ],
@@ -582,14 +503,14 @@ impl BeliefLedger {
                     scope_key: obs.scope_key,
                     claim_key,
                     stance,
-                    evidence_digest: obs.evidence_digest,
+                    evidence_digest: kept_digest,
                     status: BeliefStatus::Active,
                     superseded_by: None,
                     episode_id: obs.episode_id,
                     surprise_score: 0.0,
                     confidence: new_confidence,
-                    authority: obs.authority,
-                    is_correction: obs.is_correction,
+                    authority: kept_authority,
+                    is_correction: kept_is_correction,
                     created_at_ms: updated_created_ms,
                 },
                 0.0,
@@ -667,68 +588,6 @@ impl BeliefLedger {
             superseded_belief_ids,
             surprise_score,
         })
-    }
-
-    /// Detach removed episodes from every referencing belief row, preserving any row that still
-    /// has surviving supporting episodes and deleting rows with none left.
-    ///
-    /// Episode ids are unique across scopes, so the rows of every scope are searched.
-    pub(crate) fn remove_episodes_tx(
-        tx: &Transaction<'_>,
-        episode_ids: &[String],
-    ) -> Result<(), MnemopiError> {
-        Self::detach_episodes_tx(tx, episode_ids, EpisodeRemovalMode::DeleteIfEmpty)
-    }
-
-    /// Detach an invalidated episode from every referencing belief row, superseding an active
-    /// belief only once no surviving supporting episodes remain.
-    pub(crate) fn invalidate_episode_tx(
-        tx: &Transaction<'_>,
-        episode_id: &str,
-    ) -> Result<(), MnemopiError> {
-        let episode_id = episode_id.to_owned();
-        Self::detach_episodes_tx(
-            tx,
-            slice::from_ref(&episode_id),
-            EpisodeRemovalMode::SupersedeActiveIfEmpty,
-        )
-    }
-
-    fn detach_episodes_tx(
-        tx: &Transaction<'_>,
-        episode_ids: &[String],
-        mode: EpisodeRemovalMode,
-    ) -> Result<(), MnemopiError> {
-        if episode_ids.is_empty() {
-            return Ok(());
-        }
-        let removed: BTreeSet<&str> = episode_ids.iter().map(String::as_str).collect();
-
-        for row in select_supported_tx(tx, episode_ids)? {
-            let surviving = row.surviving_episodes(&removed)?;
-            let Some(fallback) = surviving.last() else {
-                row.resolve_unsupported_tx(tx, mode)?;
-                continue;
-            };
-
-            let next_episode_id = if removed.contains(row.episode_id.as_str()) {
-                fallback
-            } else {
-                &row.episode_id
-            };
-            tx.execute(
-                "UPDATE belief_ledger
-                 SET episode_id = ?1, supporting_episodes_json = ?2
-                 WHERE belief_id = ?3",
-                params![
-                    next_episode_id,
-                    serde_json::to_string(&surviving)?,
-                    row.belief_id
-                ],
-            )?;
-        }
-
-        Ok(())
     }
 
     /// Explicitly update the status of a belief record.
@@ -840,6 +699,82 @@ impl BeliefLedger {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// List `Active` beliefs in `scope_key` supported by at least one episode in `episode_ids`.
+    pub(crate) fn list_active_beliefs_for_episodes(
+        conn: &Connection,
+        scope_key: &str,
+        episode_ids: &[&str],
+    ) -> Result<Vec<BeliefRecord>, MnemopiError> {
+        if episode_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids_json = serde_json::to_string(episode_ids)?;
+        let mut stmt = conn.prepare(
+            "SELECT belief_id, scope_key, claim_key, stance, evidence_digest, status,
+                    superseded_by, episode_id, surprise_score, confidence, authority,
+                    is_correction, created_at_ms
+             FROM belief_ledger
+             WHERE scope_key = ?1
+               AND lower(status) = 'active'
+               AND (
+                   episode_id IN (SELECT value FROM json_each(?2))
+                   OR (
+                       supporting_episodes_json != '[]'
+                       AND json_valid(supporting_episodes_json)
+                       AND json_type(supporting_episodes_json) = 'array'
+                       AND EXISTS (
+                           SELECT 1
+                           FROM json_each(supporting_episodes_json)
+                           WHERE value IN (SELECT value FROM json_each(?2))
+                       )
+                   )
+               )
+             ORDER BY confidence DESC, created_at_ms DESC, belief_id ASC",
+        )?;
+        let rows = stmt.query_map(params![scope_key, ids_json], map_belief_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// List non-`Active` (historical) beliefs in `scope_key` either supported by an episode in
+    /// `episode_ids` or sharing a `claim_key` in `claim_keys`.
+    pub(crate) fn list_historical_beliefs_for_episodes_or_claims(
+        conn: &Connection,
+        scope_key: &str,
+        episode_ids: &[&str],
+        claim_keys: &[&str],
+    ) -> Result<Vec<BeliefRecord>, MnemopiError> {
+        if episode_ids.is_empty() && claim_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids_json = serde_json::to_string(episode_ids)?;
+        let claims_json = serde_json::to_string(claim_keys)?;
+        let mut stmt = conn.prepare(
+            "SELECT belief_id, scope_key, claim_key, stance, evidence_digest, status,
+                    superseded_by, episode_id, surprise_score, confidence, authority,
+                    is_correction, created_at_ms
+             FROM belief_ledger
+             WHERE scope_key = ?1
+               AND lower(status) != 'active'
+               AND (
+                   claim_key IN (SELECT value FROM json_each(?3))
+                   OR episode_id IN (SELECT value FROM json_each(?2))
+                   OR (
+                       supporting_episodes_json != '[]'
+                       AND json_valid(supporting_episodes_json)
+                       AND json_type(supporting_episodes_json) = 'array'
+                       AND EXISTS (
+                           SELECT 1
+                           FROM json_each(supporting_episodes_json)
+                           WHERE value IN (SELECT value FROM json_each(?2))
+                       )
+                   )
+               )
+             ORDER BY created_at_ms DESC, belief_id ASC",
+        )?;
+        let rows = stmt.query_map(params![scope_key, ids_json, claims_json], map_belief_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 }
 
