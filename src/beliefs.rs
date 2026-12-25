@@ -228,6 +228,88 @@ fn parse_supporting_episodes(
     })
 }
 
+/// The columns of a `belief_ledger` row that name its supporting episodes.
+struct BeliefSupport {
+    belief_id: String,
+    episode_id: String,
+    supporting_json: String,
+    status: String,
+}
+
+impl BeliefSupport {
+    /// The supporting episodes that are not `removed`, with the primary episode among them.
+    fn surviving_episodes(&self, removed: &BTreeSet<&str>) -> Result<Vec<String>, MnemopiError> {
+        let mut episodes = parse_supporting_episodes(&self.belief_id, &self.supporting_json)?;
+        episodes.push(self.episode_id.clone());
+
+        let mut surviving = Vec::with_capacity(episodes.len());
+        for episode_id in episodes {
+            if !removed.contains(episode_id.as_str()) && !surviving.contains(&episode_id) {
+                surviving.push(episode_id);
+            }
+        }
+        Ok(surviving)
+    }
+
+    /// Delete or supersede a belief that no episode supports any more.
+    fn resolve_unsupported_tx(
+        &self,
+        tx: &Transaction<'_>,
+        mode: EpisodeRemovalMode,
+    ) -> Result<(), MnemopiError> {
+        if mode == EpisodeRemovalMode::DeleteIfEmpty {
+            tx.execute(
+                "DELETE FROM belief_ledger WHERE belief_id = ?1",
+                params![self.belief_id],
+            )?;
+            return Ok(());
+        }
+
+        let status = match BeliefStatus::parse(&self.status)? {
+            BeliefStatus::Active => BeliefStatus::Superseded.as_str(),
+            _ => self.status.as_str(),
+        };
+        tx.execute(
+            "UPDATE belief_ledger
+             SET status = ?1, supporting_episodes_json = '[]'
+             WHERE belief_id = ?2",
+            params![status, self.belief_id],
+        )?;
+        Ok(())
+    }
+}
+
+/// Every belief row that has one of `episode_ids` as its primary or a supporting episode.
+fn select_supported_tx(
+    tx: &Transaction<'_>,
+    episode_ids: &[String],
+) -> Result<Vec<BeliefSupport>, MnemopiError> {
+    let mut stmt = tx.prepare(
+        "SELECT belief_id, episode_id, supporting_episodes_json, status
+         FROM belief_ledger
+         WHERE episode_id IN (SELECT value FROM json_each(?1))
+            OR (
+                supporting_episodes_json != '[]'
+                AND json_valid(supporting_episodes_json)
+                AND json_type(supporting_episodes_json) = 'array'
+                AND EXISTS (
+                    SELECT 1
+                    FROM json_each(supporting_episodes_json)
+                    WHERE value IN (SELECT value FROM json_each(?1))
+                )
+            )",
+    )?;
+    let rows = stmt.query_map(params![serde_json::to_string(episode_ids)?], |row| {
+        Ok(BeliefSupport {
+            belief_id: row.get(0)?,
+            episode_id: row.get(1)?,
+            supporting_json: row.get(2)?,
+            status: row.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// Stateless operations over the SQLite `belief_ledger` table.
 pub struct BeliefLedger;
 
@@ -589,30 +671,24 @@ impl BeliefLedger {
 
     /// Detach removed episodes from every referencing belief row, preserving any row that still
     /// has surviving supporting episodes and deleting rows with none left.
+    ///
+    /// Episode ids are unique across scopes, so the rows of every scope are searched.
     pub(crate) fn remove_episodes_tx(
         tx: &Transaction<'_>,
-        scope_key: Option<&str>,
         episode_ids: &[String],
     ) -> Result<(), MnemopiError> {
-        Self::detach_episodes_tx(
-            tx,
-            scope_key,
-            episode_ids,
-            EpisodeRemovalMode::DeleteIfEmpty,
-        )
+        Self::detach_episodes_tx(tx, episode_ids, EpisodeRemovalMode::DeleteIfEmpty)
     }
 
-    /// Detach an invalidated episode from every referencing belief row in `scope_key`, superseding
-    /// an active belief only once no surviving supporting episodes remain.
+    /// Detach an invalidated episode from every referencing belief row, superseding an active
+    /// belief only once no surviving supporting episodes remain.
     pub(crate) fn invalidate_episode_tx(
         tx: &Transaction<'_>,
-        scope_key: &str,
         episode_id: &str,
     ) -> Result<(), MnemopiError> {
         let episode_id = episode_id.to_owned();
         Self::detach_episodes_tx(
             tx,
-            Some(scope_key),
             slice::from_ref(&episode_id),
             EpisodeRemovalMode::SupersedeActiveIfEmpty,
         )
@@ -620,7 +696,6 @@ impl BeliefLedger {
 
     fn detach_episodes_tx(
         tx: &Transaction<'_>,
-        scope_key: Option<&str>,
         episode_ids: &[String],
         mode: EpisodeRemovalMode,
     ) -> Result<(), MnemopiError> {
@@ -628,108 +703,29 @@ impl BeliefLedger {
             return Ok(());
         }
         let removed: BTreeSet<&str> = episode_ids.iter().map(String::as_str).collect();
-        let ids_json = serde_json::to_string(episode_ids)?;
 
-        let affected: Vec<(String, String, String, String)> = if let Some(skey) = scope_key {
-            let mut stmt = tx.prepare(
-                "SELECT belief_id, episode_id, supporting_episodes_json, status
-                 FROM belief_ledger
-                 WHERE scope_key = ?1
-                   AND (
-                       episode_id IN (SELECT value FROM json_each(?2))
-                       OR (
-                           supporting_episodes_json != '[]'
-                           AND json_valid(supporting_episodes_json)
-                           AND json_type(supporting_episodes_json) = 'array'
-                           AND EXISTS (
-                               SELECT 1
-                               FROM json_each(supporting_episodes_json)
-                               WHERE value IN (SELECT value FROM json_each(?2))
-                           )
-                       )
-                   )",
-            )?;
-            let rows = stmt.query_map(params![skey, ids_json], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        } else {
-            let mut stmt = tx.prepare(
-                "SELECT belief_id, episode_id, supporting_episodes_json, status
-                 FROM belief_ledger
-                 WHERE episode_id IN (SELECT value FROM json_each(?1))
-                    OR (
-                        supporting_episodes_json != '[]'
-                        AND json_valid(supporting_episodes_json)
-                        AND json_type(supporting_episodes_json) = 'array'
-                        AND EXISTS (
-                            SELECT 1
-                            FROM json_each(supporting_episodes_json)
-                            WHERE value IN (SELECT value FROM json_each(?1))
-                        )
-                    )",
-            )?;
-            let rows = stmt.query_map(params![ids_json], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
+        for row in select_supported_tx(tx, episode_ids)? {
+            let surviving = row.surviving_episodes(&removed)?;
+            let Some(fallback) = surviving.last() else {
+                row.resolve_unsupported_tx(tx, mode)?;
+                continue;
+            };
 
-        for (belief_id, primary_episode_id, supporting_json, status_str) in affected {
-            let supporting = parse_supporting_episodes(&belief_id, &supporting_json)?;
-            let mut surviving = Vec::with_capacity(supporting.len().saturating_add(1));
-            for ep_id in supporting {
-                if !removed.contains(ep_id.as_str()) && !surviving.contains(&ep_id) {
-                    surviving.push(ep_id);
-                }
-            }
-            if !removed.contains(primary_episode_id.as_str())
-                && !surviving.contains(&primary_episode_id)
-            {
-                surviving.push(primary_episode_id.clone());
-            }
-
-            if let Some(fallback_episode_id) = surviving.last() {
-                let next_episode_id = if removed.contains(primary_episode_id.as_str()) {
-                    fallback_episode_id.as_str()
-                } else {
-                    primary_episode_id.as_str()
-                };
-                let next_supporting_json = serde_json::to_string(&surviving)?;
-                tx.execute(
-                    "UPDATE belief_ledger
-                     SET episode_id = ?1, supporting_episodes_json = ?2
-                     WHERE belief_id = ?3",
-                    params![next_episode_id, next_supporting_json, belief_id],
-                )?;
+            let next_episode_id = if removed.contains(row.episode_id.as_str()) {
+                fallback
             } else {
-                match mode {
-                    EpisodeRemovalMode::DeleteIfEmpty => {
-                        tx.execute(
-                            "DELETE FROM belief_ledger WHERE belief_id = ?1",
-                            params![belief_id],
-                        )?;
-                    }
-                    EpisodeRemovalMode::SupersedeActiveIfEmpty => {
-                        let status = BeliefStatus::parse(&status_str)?;
-                        if status == BeliefStatus::Active {
-                            tx.execute(
-                                "UPDATE belief_ledger
-                                 SET status = ?1, supporting_episodes_json = '[]'
-                                 WHERE belief_id = ?2",
-                                params![BeliefStatus::Superseded.as_str(), belief_id],
-                            )?;
-                        } else if supporting_json != "[]" {
-                            tx.execute(
-                                "UPDATE belief_ledger
-                                 SET supporting_episodes_json = '[]'
-                                 WHERE belief_id = ?1",
-                                params![belief_id],
-                            )?;
-                        }
-                    }
-                }
-            }
+                &row.episode_id
+            };
+            tx.execute(
+                "UPDATE belief_ledger
+                 SET episode_id = ?1, supporting_episodes_json = ?2
+                 WHERE belief_id = ?3",
+                params![
+                    next_episode_id,
+                    serde_json::to_string(&surviving)?,
+                    row.belief_id
+                ],
+            )?;
         }
 
         Ok(())
