@@ -163,24 +163,12 @@ fn detach_episodes_tx(
     let mut emptied_slots: BTreeSet<(String, String)> = BTreeSet::new();
 
     for row in affected {
-        let supporting = parse_supporting_episodes(&row.belief_id, &row.supporting_json)?;
-        let mut surviving = Vec::with_capacity(supporting.len().saturating_add(1));
-        for ep_id in supporting {
-            if !removed.contains(ep_id.as_str()) && !surviving.contains(&ep_id) {
-                surviving.push(ep_id);
-            }
-        }
-        if !removed.contains(row.primary_episode_id.as_str())
-            && !surviving.contains(&row.primary_episode_id)
-        {
-            surviving.push(row.primary_episode_id.clone());
-        }
-
+        let surviving = surviving_episodes_tx(tx, &row, &removed)?;
         if let Some(fallback_episode_id) = surviving.last() {
-            let next_episode_id = if removed.contains(row.primary_episode_id.as_str()) {
-                fallback_episode_id.as_str()
-            } else {
+            let next_episode_id = if surviving.contains(&row.primary_episode_id) {
                 row.primary_episode_id.as_str()
+            } else {
+                fallback_episode_id.as_str()
             };
             let next_supporting_json = serde_json::to_string(&surviving)?;
             tx.execute(
@@ -189,29 +177,30 @@ fn detach_episodes_tx(
                  WHERE belief_id = ?3",
                 params![next_episode_id, next_supporting_json, row.belief_id],
             )?;
-        } else {
-            match mode {
-                EpisodeRemovalMode::DeleteIfEmpty => {
-                    delete_belief_tx(tx, &row)?;
-                    emptied_slots.insert((row.scope_key, row.claim_key));
-                }
-                EpisodeRemovalMode::SupersedeActiveIfEmpty => {
-                    let status = BeliefStatus::parse(&row.status_str)?;
-                    if status == BeliefStatus::Active {
-                        tx.execute(
-                            "UPDATE belief_ledger
-                             SET status = ?1, supporting_episodes_json = '[]'
-                             WHERE belief_id = ?2",
-                            params![BeliefStatus::Superseded.as_str(), row.belief_id],
-                        )?;
-                    } else if row.supporting_json != "[]" {
-                        tx.execute(
-                            "UPDATE belief_ledger
-                             SET supporting_episodes_json = '[]'
-                             WHERE belief_id = ?1",
-                            params![row.belief_id],
-                        )?;
-                    }
+            continue;
+        }
+
+        match mode {
+            EpisodeRemovalMode::DeleteIfEmpty => {
+                delete_belief_tx(tx, &row)?;
+                emptied_slots.insert((row.scope_key, row.claim_key));
+            }
+            EpisodeRemovalMode::SupersedeActiveIfEmpty => {
+                let status = BeliefStatus::parse(&row.status_str)?;
+                if status == BeliefStatus::Active {
+                    tx.execute(
+                        "UPDATE belief_ledger
+                         SET status = ?1, supporting_episodes_json = '[]'
+                         WHERE belief_id = ?2",
+                        params![BeliefStatus::Superseded.as_str(), row.belief_id],
+                    )?;
+                } else if row.supporting_json != "[]" {
+                    tx.execute(
+                        "UPDATE belief_ledger
+                         SET supporting_episodes_json = '[]'
+                         WHERE belief_id = ?1",
+                        params![row.belief_id],
+                    )?;
                 }
             }
         }
@@ -224,6 +213,32 @@ fn detach_episodes_tx(
     }
 
     Ok(())
+}
+
+/// Episodes that still support a belief once those in `removed` do not. Older builds left forgotten,
+/// invalidated and deleted episodes in the list, so each one is looked up.
+fn surviving_episodes_tx(
+    tx: &Transaction<'_>,
+    row: &AffectedBeliefRow,
+    removed: &BTreeSet<&str>,
+) -> Result<Vec<String>, MnemopiError> {
+    let mut is_live = tx.prepare_cached(
+        "SELECT 1 FROM episodic_memory WHERE id = ?1 AND forgotten = 0 AND invalidated = 0",
+    )?;
+    let mut candidates = parse_supporting_episodes(&row.belief_id, &row.supporting_json)?;
+    candidates.push(row.primary_episode_id.clone());
+
+    let mut surviving = Vec::with_capacity(candidates.len());
+    for episode_id in candidates {
+        if removed.contains(episode_id.as_str()) || surviving.contains(&episode_id) {
+            continue;
+        }
+
+        if is_live.exists(params![episode_id])? {
+            surviving.push(episode_id);
+        }
+    }
+    Ok(surviving)
 }
 
 /// Delete a belief. The beliefs that it replaced now count as replaced by its own successor.
@@ -251,6 +266,9 @@ fn delete_belief_tx(tx: &Transaction<'_>, row: &AffectedBeliefRow) -> Result<(),
 /// If `(scope_key, claim_key)` has no `Active` belief, restore the most recent one whose
 /// replacement was deleted and that still has at least one live (non-forgotten, non-invalidated)
 /// supporting episode, which can belong to another scope.
+///
+/// A belief whose replacement was only invalidated stays replaced, because invalidating a belief
+/// does not bring back what it corrected.
 fn reactivate_replaced_belief_if_slot_empty_tx(
     tx: &Transaction<'_>,
     scope_key: &str,
@@ -297,7 +315,7 @@ fn reactivate_replaced_belief_if_slot_empty_tx(
                        )
                    )
                )
-             ORDER BY b.created_at_ms DESC, b.belief_id DESC
+             ORDER BY b.created_at_ms DESC, b.rowid DESC
              LIMIT 1",
         )?;
         let mut rows = stmt.query(params![scope_key, claim_key])?;

@@ -24,6 +24,7 @@ use super::{
     },
     scope::scope_key,
 };
+use crate::beliefs::BeliefLedger;
 
 /// Thread-safe SQLite WAL + FTS5 backing store for `oms-memory-mnemopi`.
 #[derive(Clone)]
@@ -308,6 +309,12 @@ impl MnemopiStore {
             "DELETE FROM belief_ledger WHERE scope_key = ?1",
             params![skey],
         )?;
+        // Beliefs of other scopes can cite episodes of this one.
+        let episode_ids: Vec<String> = tx
+            .prepare("SELECT id FROM episodic_memory WHERE scope_key = ?1")?
+            .query_map(params![skey], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        BeliefLedger::remove_episodes_tx(&tx, &episode_ids)?;
         tx.execute("DELETE FROM triples WHERE scope_key = ?1", params![skey])?;
         tx.execute("DELETE FROM facts WHERE scope_key = ?1", params![skey])?;
         tx.execute(

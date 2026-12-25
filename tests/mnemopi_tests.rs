@@ -2781,3 +2781,194 @@ async fn updating_only_the_embedding_keeps_the_recalled_text() {
         [format!("The user said in an earlier session:\n{text}")]
     );
 }
+
+/// The first build had one blob for each text, which belonged to the scope that stored it last.
+#[test]
+fn an_old_database_gets_a_blob_for_each_scope() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "oms-mnemopi-blobs-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let db_path = tmp_dir.join("mnemopi.sqlite");
+    let first = test_scope("first-blob-owner");
+    let second = test_scope("second-blob-owner");
+
+    let mem = MnemopiMemorySystem::open(&db_path).expect("open mnemopi");
+    let store = |scope: &ExecutionContextScope| {
+        mem.insert_episode(NewEpisodeInput::new(scope_key(scope), "Deploy on Fridays"))
+            .expect("store memory")
+    };
+    let forgotten = store(&first);
+    let kept = store(&second);
+
+    mem.store()
+        .lock()
+        .expect("lock sqlite")
+        .execute_batch(
+            "CREATE TABLE old_blobs (
+                 blob_ref    TEXT PRIMARY KEY,
+                 scope_key   TEXT NOT NULL,
+                 sha256_hex  TEXT NOT NULL,
+                 bytes       BLOB NOT NULL
+             );
+             INSERT INTO old_blobs
+                 SELECT blob_ref, scope_key, sha256_hex, bytes FROM contribution_blobs
+                 ORDER BY rowid LIMIT 1;
+             DROP TABLE contribution_blobs;
+             ALTER TABLE old_blobs RENAME TO contribution_blobs;
+             CREATE INDEX idx_blobs_scope ON contribution_blobs(scope_key);",
+        )
+        .expect("restore the first schema");
+    drop(mem);
+
+    for _ in 0..2 {
+        let mem = MnemopiMemorySystem::open(&db_path).expect("open old database");
+        for scope in [&first, &second] {
+            mem.load_contribution_bytes_scoped(scope, &kept.blob_ref)
+                .expect("each scope has the text");
+        }
+    }
+
+    let mem = MnemopiMemorySystem::open(&db_path).expect("open upgraded database");
+    forget(&mem, &forgotten.id);
+    mem.load_contribution_bytes_scoped(&second, &kept.blob_ref)
+        .expect("the other scope keeps its text");
+    assert!(
+        mem.load_contribution_bytes_scoped(&first, &kept.blob_ref)
+            .is_err()
+    );
+    drop(mem);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// Older builds deleted log entries without their messages, and logged messages without their text.
+/// A forgotten message stays away in both cases, but another one with the same key is stored.
+#[tokio::test]
+async fn a_forgotten_exchange_of_an_older_build_does_not_come_back() {
+    for change in [
+        "DELETE FROM retention_log",
+        "UPDATE retention_log SET retained_text = NULL",
+    ] {
+        let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+        let project = test_scope("old-forgotten-exchange");
+        let payload = message_payload(MessageRole::User, "The zeppelin lands in Bremen");
+        retain(&mem, 1, 1, &payload, &project)
+            .await
+            .expect("retain exchange");
+        forget(&mem, "ep_ret:1:1:1:mnemopi");
+
+        mem.store()
+            .lock()
+            .expect("lock sqlite")
+            .execute(change, [])
+            .expect("change the log");
+
+        retain(&mem, 1, 1, &payload, &project)
+            .await
+            .expect("retain the same exchange again");
+        assert_eq!(
+            recalled_texts(&mem, 2, "zeppelin", &project).await,
+            Vec::<String>::new(),
+            "{change}"
+        );
+
+        let other = message_payload(MessageRole::User, "The zeppelin lands in Hamburg");
+        retain(&mem, 1, 1, &other, &project)
+            .await
+            .expect("retain another exchange with a known key");
+        assert_eq!(
+            recalled_texts(&mem, 2, "zeppelin", &project).await,
+            ["The user said in an earlier session:\nThe zeppelin lands in Hamburg"],
+            "{change}"
+        );
+    }
+}
+
+/// Older builds left a forgotten episode in the list of those that support a belief.
+#[test]
+fn a_belief_does_not_outlive_its_last_episode_that_is_not_forgotten() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let skey = scope_key(&test_scope("stale-support"));
+    let mut ids = Vec::new();
+    for text in ["We run mysql", "Confirmed: we run mysql"] {
+        let id = mem
+            .insert_episode(NewEpisodeInput::new(&skey, text))
+            .expect("store memory")
+            .id;
+        mem.observe_belief(BeliefObservation::new(&skey, "db:engine", "mysql", &id))
+            .expect("observe belief");
+        ids.push(id);
+    }
+
+    mem.store()
+        .lock()
+        .expect("lock sqlite")
+        .execute(
+            "UPDATE episodic_memory SET forgotten = 1 WHERE id = ?1",
+            [&ids[0]],
+        )
+        .expect("forget as an older build did");
+
+    forget(&mem, &ids[1]);
+    assert_eq!(mem.list_beliefs(&skey).expect("list beliefs"), Vec::new());
+}
+
+/// A belief of another scope can rest on a memory of the deleted one.
+#[tokio::test]
+async fn deleting_a_scope_removes_beliefs_that_cite_it_from_another_scope() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let source = test_scope("deleted-source");
+    let citing = scope_key(&test_scope("citing-deleted-source"));
+    let id = mem
+        .insert_episode(NewEpisodeInput::new(scope_key(&source), "We run mysql"))
+        .expect("store memory")
+        .id;
+    mem.observe_belief(BeliefObservation::new(&citing, "db:engine", "mysql", &id))
+        .expect("observe belief");
+
+    mem.delete_scope(&source).await.expect("delete scope");
+    assert_eq!(mem.list_beliefs(&citing).expect("list beliefs"), Vec::new());
+}
+
+/// An upgrade can leave several beliefs that the same one replaced. Of those from the same
+/// millisecond, the one that was stored last is restored, whatever its random ID is.
+#[test]
+fn the_belief_that_was_stored_last_is_restored() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let skey = scope_key(&test_scope("same-time-beliefs"));
+    let id = mem
+        .insert_episode(NewEpisodeInput::new(&skey, "We run something"))
+        .expect("store memory")
+        .id;
+    let newest = mem
+        .insert_episode(NewEpisodeInput::new(&skey, "We run sqlite"))
+        .expect("store memory")
+        .id;
+    let replacement = mem
+        .observe_belief(BeliefObservation::new(
+            &skey,
+            "db:engine",
+            "sqlite",
+            &newest,
+        ))
+        .expect("observe belief")
+        .belief
+        .belief_id;
+
+    for (belief_id, stance) in [("bel_z", "mysql"), ("bel_a", "postgresql")] {
+        mem.store()
+            .lock()
+            .expect("lock sqlite")
+            .execute(
+                "INSERT INTO belief_ledger
+                    (belief_id, scope_key, claim_key, stance, evidence_digest, status,
+                     superseded_by, episode_id, created_at_ms)
+                 VALUES (?1, ?2, 'db:engine', ?3, '', 'Superseded', ?4, ?5, 1000)",
+                [belief_id, &skey, stance, &replacement, &id],
+            )
+            .expect("insert replaced belief");
+    }
+
+    forget(&mem, &newest);
+    assert_eq!(active_stances(&mem, &skey), ["postgresql"]);
+}

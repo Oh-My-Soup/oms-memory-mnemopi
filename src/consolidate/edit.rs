@@ -22,13 +22,15 @@ use crate::{
     },
 };
 
-/// Metadata that a forgotten episode keeps: its audit, and the session that it is deleted with.
-/// Everything else can describe the forgotten text, also what a library user put there.
-const FORGOTTEN_METADATA_KEYS: [&str; 5] = [
+/// Metadata that a forgotten episode keeps: its audit, the session that it is deleted with, and the
+/// digest by which a retained exchange is recognized when it is delivered again. Everything else can
+/// describe the forgotten text, also what a library user put there.
+const FORGOTTEN_METADATA_KEYS: [&str; 6] = [
     "audit_trail",
     "branch_id",
     "forget_reason",
     "forgotten_at_ms",
+    "payload_ref",
     "session_id",
 ];
 
