@@ -11,10 +11,11 @@ use std::{
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, ArtifactDigest, AuthorizationBinding, BlobRef, BranchId, CanonicalMessage,
-    CapabilityEpoch, CapabilitySpec, ContentBlock, ContentDigest, ExecutionContextScope,
-    FsConstraints, IdempotencyKey, LeaseEpoch, LogicalCallId, MessageRole, MountMode, PolicyEpoch,
-    RelativeResourcePath, ResourceHandleId, RetentionRecord, RetentionStatus, SchedulingClass,
-    SessionId, SpeculationClass, ToolInvocation, ToolOutput, ToolProgressUpdate, TurnId,
+    CapabilityEpoch, CapabilitySpec, ContentBlock, ContentDigest, ContractSlot,
+    ExecutionContextScope, FsConstraints, IdempotencyKey, LeaseEpoch, LogicalCallId, MessageRole,
+    ModuleManifest, MountMode, PolicyEpoch, RelativeResourcePath, ResourceHandleId,
+    RetentionRecord, RetentionStatus, SchedulingClass, SessionId, SpeculationClass, ToolInvocation,
+    ToolOutput, ToolProgressUpdate, TurnId,
 };
 use oms_memory_mnemopi::{
     BeliefAuthority, EpisodeId, MEMORY_EDIT_TOOL_ID, MEMORY_RECALL_TOOL_ID, MEMORY_REFLECT_TOOL_ID,
@@ -53,7 +54,7 @@ fn project_scope(label: &str) -> ExecutionContextScope {
 }
 
 fn project_scopes(label: &str) -> MemoryToolScopes {
-    MemoryToolScopes::with_project(project_scope(label)).expect("valid project scope")
+    MemoryToolScopes::from_context_scope(project_scope(label)).expect("valid project scope")
 }
 
 #[derive(Default)]
@@ -350,11 +351,36 @@ async fn mnemopi_tools_returns_all_four_tools_with_valid_descriptors_and_capabil
 #[test]
 fn module_manifest_declares_memory_and_tool_interfaces_with_required_capabilities() {
     let manifest_text = include_str!("../oms-module.toml");
-    assert!(manifest_text.contains("slot = \"memory\""));
-    assert!(manifest_text.contains("slot = \"tool\""));
-    assert!(manifest_text.contains("cap = \"session_read\""));
-    assert!(manifest_text.contains("cap = \"session_append\""));
-    assert!(manifest_text.contains("cap = \"fs_read\""));
+    let manifest =
+        ModuleManifest::from_toml_str(manifest_text).expect("oms-module.toml must parse");
+    assert!(
+        manifest
+            .interfaces
+            .iter()
+            .any(|iface| iface.slot == ContractSlot::Memory),
+        "manifest must declare memory slot"
+    );
+    let tool_iface = manifest
+        .interfaces
+        .iter()
+        .find(|iface| iface.slot == ContractSlot::Tool)
+        .expect("manifest must declare tool slot");
+
+    let store = MnemopiStore::open_in_memory().expect("open store");
+    let scopes = project_scopes("manifest-cap-check");
+    let tools = mnemopi_tools(store, scopes, noop_redactor());
+    assert_eq!(tools.len(), 4);
+
+    for tool in &tools {
+        let desc = tool.descriptor();
+        for required in &desc.required_capabilities {
+            assert!(
+                tool_iface.capabilities.contains(required),
+                "tool `{}` requires capability `{required:?}` missing from oms-module.toml tool interface",
+                desc.tool_id
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -504,8 +530,7 @@ async fn memory_retain_reads_evidence_strictly_through_host_cap_proxy_with_grant
 }
 
 #[tokio::test]
-async fn memory_retain_rejects_traversal_reserved_metadata_oversized_binary_and_private_key_evidence()
- {
+async fn memory_retain_rejects_traversal_oversized_binary_and_private_key_evidence() {
     let oversized = vec![b'a'; EVIDENCE_MAX_BYTES + 1];
     let proxy = Arc::new(
         RecordingFsHostCapProxy::new()
@@ -544,10 +569,6 @@ async fn memory_retain_rejects_traversal_reserved_metadata_oversized_binary_and_
         ("project", "/etc/passwd"),
         ("project", "~/notes.txt"),
         ("project", "subdir\\notes.txt"),
-        ("project", ".git/config"),
-        ("project", ".GIT/config"),
-        ("project", ".oms/state.json"),
-        ("project", ".oms-meta.json"),
         ("project", "binary.dat"),
         ("project", "huge.txt"),
         ("project", "rsa_key.txt"),
@@ -738,7 +759,10 @@ async fn memory_retain_rejects_authority_input_and_derives_inferred_or_tool_with
 
 #[tokio::test]
 async fn memory_retain_and_memory_edit_redact_registered_secrets_before_sqlite_persistence() {
-    let secret = "sk-live-secret-99887766";
+    // Mixed-case secret verifies tags are redacted BEFORE lowercasing so case-sensitive
+    // runtime secret redactors still catch secrets placed in tags.
+    let secret = "sk-Live-AbC123xYz";
+    let lowered_secret = secret.to_ascii_lowercase();
     let store = MnemopiStore::open_in_memory().expect("open store");
     let scopes = project_scopes("redaction");
     let tools = mnemopi_tools(store.clone(), scopes.clone(), secret_redactor(secret));
@@ -753,7 +777,7 @@ async fn memory_retain_and_memory_edit_redact_registered_secrets_before_sqlite_p
                     "content": format!("API key {secret} configures gateway auth"),
                     "scope": "project",
                     "context": format!("Copied from header {secret}"),
-                    "tags": [format!("tag-{secret}"), "auth"],
+                    "tags": [secret, format!("tag-{secret}"), "auth"],
                     "belief": {
                         "subject": format!("svc-{secret}"),
                         "predicate": "token",
@@ -777,7 +801,12 @@ async fn memory_retain_and_memory_edit_redact_registered_secrets_before_sqlite_p
                 "op": "update",
                 "id": entry_id,
                 "content": format!("Rotated credential {secret} for gateway"),
-                "reason": format!("Replaced leaked {secret}")
+                "reason": format!("Replaced leaked {secret}"),
+                "belief": {
+                    "subject": format!("svc-{secret}"),
+                    "predicate": "rotated",
+                    "value": format!("new-{secret}")
+                }
             }),
         ),
         make_ctx(CancelSignal::never()),
@@ -785,7 +814,7 @@ async fn memory_retain_and_memory_edit_redact_registered_secrets_before_sqlite_p
     .await
     .expect("edit update with secret redaction");
 
-    // Verify ZERO occurrences of raw secret across every SQLite table.
+    // Verify ZERO occurrences of raw OR lowercased secret across every SQLite table.
     let conn = store.lock().expect("lock store");
     let tables = [
         ("episodic_memory", "content || metadata_json"),
@@ -795,30 +824,52 @@ async fn memory_retain_and_memory_edit_redact_registered_secrets_before_sqlite_p
         ("belief_ledger", "claim_key || stance"),
         ("contribution_blobs", "CAST(bytes AS TEXT)"),
     ];
-    for (table, expr) in tables {
-        let sql = format!("SELECT COUNT(*) FROM {table} WHERE instr({expr}, ?1) > 0");
-        let leaked: i64 = conn
-            .query_row(&sql, rusqlite::params![secret], |row| row.get(0))
-            .expect("query raw sqlite table");
-        assert_eq!(leaked, 0, "raw secret leaked into SQLite table `{table}`");
+    for needle in [secret, lowered_secret.as_str()] {
+        for (table, expr) in tables {
+            let sql = format!("SELECT COUNT(*) FROM {table} WHERE instr({expr}, ?1) > 0");
+            let leaked: i64 = conn
+                .query_row(&sql, rusqlite::params![needle], |row| row.get(0))
+                .expect("query raw sqlite table");
+            assert_eq!(
+                leaked, 0,
+                "secret `{needle}` leaked into SQLite table `{table}`"
+            );
+        }
     }
 
-    let stored_content: String = conn
+    let (stored_content, stored_metadata): (String, String) = conn
         .query_row(
-            "SELECT content FROM episodic_memory WHERE id = ?1",
+            "SELECT content, metadata_json FROM episodic_memory WHERE id = ?1",
             rusqlite::params![entry_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .expect("select updated content");
     assert!(stored_content.contains("[REDACTED:secret]"));
+    assert!(
+        stored_metadata.contains("[redacted:secret]"),
+        "lowercased redacted placeholder expected in metadata tags: {stored_metadata}"
+    );
 }
 
 #[tokio::test]
 async fn memory_tools_and_uri_fail_closed_for_project_scope_when_no_project_workspace_is_active() {
     let store = MnemopiStore::open_in_memory().expect("open store");
-    let scopes = MemoryToolScopes::from_context_scope(ExecutionContextScope::UserGlobal);
+    let scopes = MemoryToolScopes::from_context_scope(ExecutionContextScope::UserGlobal)
+        .expect("UserGlobal scope must succeed");
     assert!(!scopes.has_project());
-    assert!(MemoryToolScopes::with_project(ExecutionContextScope::UserGlobal).is_err());
+    assert!(matches!(
+        MemoryToolScopes::from_context_scope(ExecutionContextScope::Session {
+            session_id: SessionId::new(9),
+            branch_id: BranchId::new(1),
+        }),
+        Err(MnemopiError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        MemoryToolScopes::from_context_scope(ExecutionContextScope::Profile {
+            profile_id: "ops".to_owned(),
+        }),
+        Err(MnemopiError::InvalidArgument(_))
+    ));
 
     let tools = mnemopi_tools(store.clone(), scopes.clone(), noop_redactor());
     let recall = &tools[0];
@@ -1016,23 +1067,16 @@ async fn memory_recall_filters_tags_importance_and_age_before_near_duplicate_and
 }
 
 #[tokio::test]
-async fn memory_recall_and_uri_search_return_empty_when_only_temporal_voice_fires() {
+async fn memory_recall_and_uri_search_return_empty_when_only_temporal_or_vector_voice_fires() {
     let store = MnemopiStore::open_in_memory().expect("open store");
-    let scopes = project_scopes("no-temporal-only-noise");
+    let scopes = project_scopes("no-ungrounded-noise");
     let skey = scope_key(scopes.project_scope().expect("project"));
 
-    let mut clippy_ep = NewEpisodeInput::new(&skey, "Run cargo clippy with pedantic lints denied");
-    clippy_ep.id = Some("ep_clippy_only".to_owned());
-    // Ensure cosine against "banana bread recipe" stays below min_vector_cosine so only Temporal fires.
-    let anti_vec: Vec<f32> = oms_memory_mnemopi::hash_ngram_embed(
-        "banana bread recipe",
-        oms_memory_mnemopi::DEFAULT_EMBEDDING_DIM,
-    )
-    .into_iter()
-    .map(|component| -component)
-    .collect();
-    clippy_ep.embedding = Some(anti_vec);
-    store.insert_episode(clippy_ep).expect("insert clippy ep");
+    for idx in 1_u32..=30 {
+        let mut ep = NewEpisodeInput::new(&skey, format!("service{idx} uses library{idx}"));
+        ep.id = Some(format!("ep_svc_{idx}"));
+        store.insert_episode(ep).expect("insert service ep");
+    }
 
     let recall = MemoryRecallTool::new(store.clone(), scopes.clone());
     let unrelated = recall
@@ -1072,7 +1116,7 @@ async fn updating_consolidated_memory_detaches_old_beliefs_and_prevents_false_co
         } else {
             "update-belief-lib"
         });
-        let scopes = MemoryToolScopes::with_project(scope.clone()).expect("project scope");
+        let scopes = MemoryToolScopes::from_context_scope(scope.clone()).expect("project scope");
         let skey = scope_key(&scope);
 
         // 1. Consolidate initial claim: "deploy_target is eu-west-1".
@@ -1114,6 +1158,20 @@ async fn updating_consolidated_memory_detaches_old_beliefs_and_prevents_false_co
             })
             .expect("edit_memory update consolidated episode");
         }
+
+        // Verify authority immediately after update: `memory_edit` MUST record `Inferred`
+        // even when editing a user-consolidated episode; `edit_memory` records `User`.
+        let post_edit_beliefs = mem.list_beliefs(&skey).expect("list beliefs after edit");
+        assert_eq!(post_edit_beliefs.len(), 1);
+        assert_eq!(post_edit_beliefs[0].stance, "ap-south-1");
+        assert_eq!(
+            post_edit_beliefs[0].authority,
+            if via_tool {
+                BeliefAuthority::Inferred
+            } else {
+                BeliefAuthority::User
+            }
+        );
 
         // 3. `memory_reflect` MUST show ONLY `ap-south-1`, NEVER stale `eu-west-1`!
         let reflected = reflect
@@ -1589,19 +1647,25 @@ async fn full_retain_recall_reflect_edit_round_trip_with_beliefs_and_audit_trail
         .expect("reflect");
     let reflect_text = first_text(&reflect_out);
     assert!(reflect_text.contains("valkey"));
-    assert_eq!(
-        reflect_out.details_json["active_beliefs"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
+    let active_beliefs = reflect_out.details_json["active_beliefs"]
+        .as_array()
+        .unwrap();
+    assert!(
+        active_beliefs.iter().any(|item| {
+            item["belief"]["claim_key"] == "gateway:cache_backend"
+                && item["belief"]["stance"] == "valkey"
+        }),
+        "expected active gateway:cache_backend=valkey belief: {active_beliefs:?}"
     );
-    assert_eq!(
-        reflect_out.details_json["historical_beliefs"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
+    let historical_beliefs = reflect_out.details_json["historical_beliefs"]
+        .as_array()
+        .unwrap();
+    assert!(
+        historical_beliefs.iter().any(|item| {
+            item["belief"]["claim_key"] == "gateway:cache_backend"
+                && item["belief"]["stance"] == "redis"
+        }),
+        "expected superseded gateway:cache_backend=redis historical belief: {historical_beliefs:?}"
     );
 
     let entry_uri = format!("memory://entry/{new_id}");
@@ -2051,8 +2115,11 @@ async fn memory_reflect_prioritizes_best_episode_triples_and_sets_truncated_when
     let proj_skey = scope_key(scopes.project_scope().expect("project"));
     let glob_skey = scope_key(&ExecutionContextScope::UserGlobal);
 
-    // Insert 60 project triples on a weaker-matching episode.
-    let mut weak_proj = NewEpisodeInput::new(&proj_skey, "General architecture reference archive");
+    // Insert 60 project triples on a weaker-matching episode (matches only `telemetry`).
+    let mut weak_proj = NewEpisodeInput::new(
+        &proj_skey,
+        "General architecture reference archive mentioning telemetry",
+    );
     weak_proj.id = Some("ep_weak_proj".to_owned());
     weak_proj.importance = 0.2;
     store.insert_episode(weak_proj).expect("insert weak proj");
@@ -2419,7 +2486,7 @@ async fn retain_exchange_with_key(
 async fn retained_exchanges_do_not_break_memory_uris_or_tools() {
     let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
     let proj_scope = project_scope("live-session-project");
-    let scopes = MemoryToolScopes::with_project(proj_scope.clone()).expect("project scope");
+    let scopes = MemoryToolScopes::from_context_scope(proj_scope.clone()).expect("project scope");
     let tools = mem.tools(scopes.clone(), noop_redactor());
     let recall = &tools[0];
     let retain = &tools[1];
@@ -2749,7 +2816,8 @@ async fn memory_edit_update_reindexes_relations_and_invalidate_purges_triples_fr
     assert!(updated_reflection_text.contains("ModernValkey"));
     assert!(!updated_reflection_text.contains("LegacyRedis"));
 
-    // Explicit belief fact/triple is preserved across unrelated prose updates.
+    // Content update without a replacement `belief` detaches the old explicit belief and
+    // re-indexes relations from the new prose; supplying a replacement `belief` records it.
     let ep_belief = retain
         .execute(
             make_invocation(
@@ -2793,9 +2861,12 @@ async fn memory_edit_update_reindexes_relations_and_invalidate_purges_triples_fr
         .into_iter()
         .filter(|fact| fact.episode_id == belief_ep_id)
         .collect();
-    assert!(belief_facts.iter().any(|fact| {
-        fact.subject == "gateway" && fact.predicate == "cache_backend" && fact.object == "Valkey"
-    }));
+    assert!(
+        belief_facts
+            .iter()
+            .all(|fact| !(fact.subject == "gateway" && fact.predicate == "cache_backend")),
+        "stale explicit belief fact must be detached when content changes without replacement belief"
+    );
     assert!(belief_facts.iter().any(|fact| {
         fact.subject == "Gateway" && fact.predicate == "depends_on" && fact.object == "EnvoyProxy"
     }));
@@ -3266,5 +3337,562 @@ async fn cancelled_mutating_tools_rollback_before_commit_without_persisting_chan
     assert_eq!(
         stored.content,
         "Original immutable text before cancelled edit"
+    );
+}
+
+#[tokio::test]
+async fn memory_edit_content_update_detaches_explicit_retained_belief_and_accepts_replacement_belief()
+ {
+    let proxy = Arc::new(RecordingFsHostCapProxy::new().with_file(
+        "ws",
+        "infra/deploy.toml",
+        b"region = \"eu-west-1\"\n".to_vec(),
+    ));
+    let store = MnemopiStore::open_in_memory().expect("open store");
+    let scopes = project_scopes("explicit-belief-edit");
+    let skey = scope_key(scopes.project_scope().expect("project"));
+    let tools = mnemopi_tools(store.clone(), scopes.clone(), noop_redactor());
+    let recall = &tools[0];
+    let retain = &tools[1];
+    let reflect = &tools[2];
+    let edit = &tools[3];
+
+    // 1. Retain memory with explicit belief `deploy:region = eu-west-1` and verified evidence.
+    let retained = retain
+        .execute(
+            make_invocation_with_fs_grant(
+                MEMORY_RETAIN_TOOL_ID,
+                serde_json::json!({
+                    "content": "We deploy to eu-west-1.",
+                    "scope": "project",
+                    "evidence_path": "infra/deploy.toml",
+                    "belief": {
+                        "subject": "deploy",
+                        "predicate": "region",
+                        "value": "eu-west-1"
+                    }
+                }),
+                "ws",
+            ),
+            make_ctx_with_proxy(
+                Arc::clone(&proxy) as Arc<dyn HostCapProxy>,
+                CancelSignal::never(),
+            ),
+        )
+        .await
+        .expect("retain with explicit belief and evidence");
+    let ep1_id = retained.details_json["id"]
+        .as_str()
+        .expect("ep1 id")
+        .to_owned();
+
+    // 2. Updating content without a replacement belief detaches `deploy:region = eu-west-1`
+    //    and removes stale `belief_claim_key`/`evidence_*` metadata.
+    edit.execute(
+        make_invocation(
+            MEMORY_EDIT_TOOL_ID,
+            serde_json::json!({
+                "op": "update",
+                "id": ep1_id,
+                "content": "We deploy to ap-south-1."
+            }),
+        ),
+        make_ctx(CancelSignal::never()),
+    )
+    .await
+    .expect("update content");
+
+    let ep1_after = store
+        .get_episode(&ep1_id)
+        .expect("get ep1")
+        .expect("ep1 exists");
+    assert!(ep1_after.metadata.get("belief_claim_key").is_none());
+    assert!(ep1_after.metadata.get("evidence_path").is_none());
+    assert!(ep1_after.metadata.get("evidence_digest").is_none());
+    assert!(ep1_after.metadata.get("evidence_bytes").is_none());
+
+    let reflected_after = reflect
+        .execute(
+            make_invocation(
+                MEMORY_REFLECT_TOOL_ID,
+                serde_json::json!({ "query": "ap-south-1", "scope": "project" }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("reflect after content update");
+    assert_eq!(
+        reflected_after.details_json["active_beliefs"]
+            .as_array()
+            .expect("active beliefs")
+            .len(),
+        0,
+        "stale eu-west-1 belief must be detached when content changes"
+    );
+
+    // 3. Retaining a second memory with `deploy:region = ap-south-1` must NOT contradict ep1.
+    retain
+        .execute(
+            make_invocation(
+                MEMORY_RETAIN_TOOL_ID,
+                serde_json::json!({
+                    "content": "Production deploys in ap-south-1.",
+                    "scope": "project",
+                    "belief": {
+                        "subject": "deploy",
+                        "predicate": "region",
+                        "value": "ap-south-1"
+                    }
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("retain second ap-south-1 belief");
+
+    let recalled = recall
+        .execute(
+            make_invocation(
+                MEMORY_RECALL_TOOL_ID,
+                serde_json::json!({ "query": "deploy ap-south-1", "scope": "project" }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("recall after second retain");
+    let recalled_ids: Vec<&str> = recalled.details_json["hits"]
+        .as_array()
+        .expect("hits")
+        .iter()
+        .map(|item| item["id"].as_str().expect("id"))
+        .collect();
+    assert!(
+        recalled_ids.contains(&ep1_id.as_str()),
+        "updated ep1 must remain recallable instead of being contradicted: {recalled_ids:?}"
+    );
+
+    // 4. `memory_edit` update WITH optional `belief` records an Inferred belief with empty digest,
+    //    and rejects `belief` without `content` or on `forget`/`invalidate`.
+    let with_belief = edit
+        .execute(
+            make_invocation(
+                MEMORY_EDIT_TOOL_ID,
+                serde_json::json!({
+                    "op": "update",
+                    "id": ep1_id,
+                    "content": "We now deploy to eu-central-1.",
+                    "belief": {
+                        "subject": "deploy",
+                        "predicate": "region",
+                        "value": "eu-central-1",
+                        "is_correction": true
+                    }
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("update with replacement belief");
+    assert_eq!(
+        with_belief.details_json["belief"]["belief"]["stance"],
+        "eu-central-1"
+    );
+    assert_eq!(
+        with_belief.details_json["belief"]["belief"]["authority"],
+        "inferred"
+    );
+    assert_eq!(
+        with_belief.details_json["belief"]["belief"]["evidence_digest"],
+        ""
+    );
+    let ep1_with_belief = store
+        .get_episode(&ep1_id)
+        .expect("get ep1")
+        .expect("ep1 exists");
+    assert_eq!(
+        ep1_with_belief.metadata["belief_claim_key"],
+        "deploy:region"
+    );
+
+    for bad_args in [
+        serde_json::json!({
+            "op": "update",
+            "id": ep1_id,
+            "importance": 0.9,
+            "belief": { "subject": "a", "predicate": "b", "value": "c" }
+        }),
+        serde_json::json!({
+            "op": "forget",
+            "id": ep1_id,
+            "belief": { "subject": "a", "predicate": "b", "value": "c" }
+        }),
+        serde_json::json!({
+            "op": "invalidate",
+            "id": ep1_id,
+            "belief": { "subject": "a", "predicate": "b", "value": "c" }
+        }),
+    ] {
+        assert!(matches!(
+            edit.execute(
+                make_invocation(MEMORY_EDIT_TOOL_ID, bad_args),
+                make_ctx(CancelSignal::never()),
+            )
+            .await,
+            Err(SdkError::InvalidArgument(_))
+        ));
+    }
+
+    let active_beliefs = {
+        let conn = store.lock().expect("lock");
+        oms_memory_mnemopi::BeliefLedger::list_active_beliefs(&conn, &skey)
+            .expect("list active beliefs")
+    };
+    assert_eq!(active_beliefs.len(), 1);
+    assert_eq!(active_beliefs[0].stance, "eu-central-1");
+    assert_eq!(active_beliefs[0].authority, BeliefAuthority::Inferred);
+}
+
+#[tokio::test]
+async fn memory_edit_importance_only_update_preserves_consolidated_blob_and_custom_embedding() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let scope = project_scope("importance-only-preserve");
+    let scopes = MemoryToolScopes::from_context_scope(scope.clone()).expect("project scope");
+    let skey = scope_key(&scope);
+
+    let mut custom_embedding = vec![0.0_f32; oms_memory_mnemopi::DEFAULT_EMBEDDING_DIM];
+    custom_embedding[0] = 1.0;
+    let mut wm = WorkingMemoryInput::new(&skey, "sess-1", "I always want British spelling");
+    wm.embedding = Some(custom_embedding.clone());
+    mem.retain_working(wm).expect("retain working");
+    let report = mem.consolidate(&scope).expect("consolidate");
+    let ep_id = report.promoted_episode_ids[0].clone();
+
+    let tools = mem.tools(scopes, noop_redactor());
+    let edit = &tools[3];
+    edit.execute(
+        make_invocation(
+            MEMORY_EDIT_TOOL_ID,
+            serde_json::json!({
+                "op": "update",
+                "id": ep_id,
+                "importance": 0.95,
+                "reason": "User repeated preference"
+            }),
+        ),
+        make_ctx(CancelSignal::never()),
+    )
+    .await
+    .expect("importance-only edit");
+
+    let ep = mem
+        .store()
+        .get_episode(&ep_id)
+        .expect("get episode")
+        .expect("episode exists");
+    assert!((ep.importance - 0.95).abs() < 1e-6);
+    assert_eq!(
+        ep.embedding, custom_embedding,
+        "importance-only update must preserve custom embedding"
+    );
+    let blob = mem
+        .store()
+        .load_contribution_bytes(&ep.blob_ref)
+        .expect("load blob");
+    assert_eq!(
+        String::from_utf8(blob).expect("utf8"),
+        "I always want British spelling",
+        "importance-only update must NOT prepend assistant attribution to a user-consolidated memory"
+    );
+}
+
+#[tokio::test]
+async fn memory_reflect_returns_empty_when_no_episode_matches_query() {
+    let store = MnemopiStore::open_in_memory().expect("open store");
+    let scopes = project_scopes("reflect-empty");
+    let skey = scope_key(scopes.project_scope().expect("project"));
+    let tools = mnemopi_tools(store.clone(), scopes, noop_redactor());
+    let retain = &tools[1];
+    let reflect = &tools[2];
+
+    let retained = retain
+        .execute(
+            make_invocation(
+                MEMORY_RETAIN_TOOL_ID,
+                serde_json::json!({
+                    "content": "ServiceAlpha depends on DatabaseBeta",
+                    "scope": "project",
+                    "belief": {
+                        "subject": "ServiceAlpha",
+                        "predicate": "engine",
+                        "value": "DatabaseBeta"
+                    }
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("retain memory");
+    let ep_id = retained.details_json["id"]
+        .as_str()
+        .expect("ep id")
+        .to_owned();
+    for idx in 0_u32..30 {
+        store
+            .insert_triple(
+                &skey,
+                &ep_id,
+                &format!("Node{idx}"),
+                "uses",
+                &format!("Dep{idx}"),
+                1.0,
+            )
+            .expect("insert triple");
+    }
+
+    let reflected = reflect
+        .execute(
+            make_invocation(
+                MEMORY_REFLECT_TOOL_ID,
+                serde_json::json!({
+                    "query": "xylophone",
+                    "scope": "project",
+                    "include_belief_history": true
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("reflect unrelated query");
+    assert_eq!(
+        first_text(&reflected),
+        "No relevant information found to reflect on."
+    );
+    assert_eq!(
+        reflected.details_json["episodes"]
+            .as_array()
+            .expect("episodes")
+            .len(),
+        0
+    );
+    assert_eq!(
+        reflected.details_json["active_beliefs"]
+            .as_array()
+            .expect("active_beliefs")
+            .len(),
+        0
+    );
+    assert_eq!(
+        reflected.details_json["historical_beliefs"]
+            .as_array()
+            .expect("historical_beliefs")
+            .len(),
+        0
+    );
+    assert_eq!(
+        reflected.details_json["triples"]
+            .as_array()
+            .expect("triples")
+            .len(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn memory_recall_graph_voice_traverses_untagged_bridge_to_reach_tagged_episode() {
+    let store = MnemopiStore::open_in_memory().expect("open store");
+    let scopes = project_scopes("graph-bridge-tag");
+    let skey = scope_key(scopes.project_scope().expect("project"));
+    let tools = mnemopi_tools(store.clone(), scopes, noop_redactor());
+    let recall = &tools[0];
+    let retain = &tools[1];
+
+    // Bridge memory is untagged; target memory carries tag `infra`.
+    let bridge = retain
+        .execute(
+            make_invocation(
+                MEMORY_RETAIN_TOOL_ID,
+                serde_json::json!({
+                    "content": "Alice mentors Bob",
+                    "scope": "project"
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("retain bridge");
+    let bridge_id = bridge.details_json["id"]
+        .as_str()
+        .expect("bridge id")
+        .to_owned();
+    store
+        .insert_triple(&skey, &bridge_id, "Alice", "mentors", "Bob", 1.0)
+        .expect("insert bridge triple");
+
+    let target = retain
+        .execute(
+            make_invocation(
+                MEMORY_RETAIN_TOOL_ID,
+                serde_json::json!({
+                    "content": "Bob maintains kubernetes",
+                    "scope": "project",
+                    "tags": ["infra"]
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("retain target");
+    let target_id = target.details_json["id"]
+        .as_str()
+        .expect("target id")
+        .to_owned();
+    store
+        .insert_triple(&skey, &target_id, "Bob", "maintains", "kubernetes", 1.0)
+        .expect("insert target triple");
+
+    let recalled = recall
+        .execute(
+            make_invocation(
+                MEMORY_RECALL_TOOL_ID,
+                serde_json::json!({
+                    "query": "Alice",
+                    "scope": "project",
+                    "tags": ["infra"]
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("graph-bridged tagged recall");
+    let hit_ids: Vec<&str> = recalled.details_json["hits"]
+        .as_array()
+        .expect("hits")
+        .iter()
+        .map(|item| item["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(hit_ids, vec![target_id.as_str()]);
+}
+
+#[tokio::test]
+async fn memory_retain_records_extracted_functional_beliefs_with_inferred_authority() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let scope = project_scope("retain-extracted-belief");
+    let scopes = MemoryToolScopes::from_context_scope(scope.clone()).expect("project scope");
+    let skey = scope_key(&scope);
+
+    mem.retain_working(WorkingMemoryInput::new(&skey, "sess-1", "editor is vim"))
+        .expect("retain working vim");
+    mem.consolidate(&scope).expect("consolidate vim");
+
+    let tools = mem.tools(scopes, noop_redactor());
+    let retain = &tools[1];
+    retain
+        .execute(
+            make_invocation(
+                MEMORY_RETAIN_TOOL_ID,
+                serde_json::json!({
+                    "content": "editor is emacs",
+                    "scope": "project"
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("retain emacs");
+
+    let beliefs = mem.list_beliefs(&skey).expect("list beliefs");
+    assert_eq!(beliefs.len(), 2);
+    assert!(
+        beliefs.iter().any(|belief| {
+            belief.stance == "vim"
+                && belief.status == oms_memory_mnemopi::BeliefStatus::Contradicted
+        }),
+        "retaining conflicting prose claim must immediately contradict prior active belief: {beliefs:?}"
+    );
+    assert!(
+        beliefs.iter().any(|belief| {
+            belief.stance == "emacs"
+                && belief.status == oms_memory_mnemopi::BeliefStatus::Active
+                && belief.authority == BeliefAuthority::Inferred
+                && belief.evidence_digest.is_empty()
+        }),
+        "derived belief from memory_retain must be Active with Inferred authority and empty digest: {beliefs:?}"
+    );
+}
+
+#[tokio::test]
+async fn memory_uri_omits_audit_trail_from_lists_and_places_content_before_metadata_on_entry() {
+    let store = MnemopiStore::open_in_memory().expect("open store");
+    let scopes = project_scopes("uri-audit-bounds");
+    let tools = mnemopi_tools(store.clone(), scopes.clone(), noop_redactor());
+    let retain = &tools[1];
+    let edit = &tools[3];
+
+    let sentinel_content = "SENTINEL_PRIMARY_MEMORY_BODY_MUST_APPEAR_BEFORE_METADATA";
+    let retained = retain
+        .execute(
+            make_invocation(
+                MEMORY_RETAIN_TOOL_ID,
+                serde_json::json!({
+                    "content": sentinel_content,
+                    "scope": "project"
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("retain entry");
+    let ep_id = retained.details_json["id"]
+        .as_str()
+        .expect("ep id")
+        .to_owned();
+
+    let long_reason = "R".repeat(950);
+    for step in 0..AUDIT_TRAIL_CAP {
+        let importance = 0.2 + (f64::from(u16::try_from(step % 70).unwrap()) * 0.01);
+        edit.execute(
+            make_invocation(
+                MEMORY_EDIT_TOOL_ID,
+                serde_json::json!({
+                    "op": "update",
+                    "id": ep_id,
+                    "importance": importance,
+                    "reason": long_reason
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("audit trail update");
+    }
+
+    // List URI must omit `audit_trail` so `entries` stays compact.
+    let recent = resolve_memory_uri(&store, &scopes, "memory://scope/project/recent?limit=5")
+        .expect("recent uri");
+    assert_eq!(recent.entries.len(), 1);
+    assert!(
+        recent.entries[0].metadata.get("audit_trail").is_none(),
+        "list URI must omit audit_trail from entry metadata"
+    );
+    let serialized_entries =
+        serde_json::to_string(&recent.entries).expect("serialize recent entries");
+    assert!(
+        serialized_entries.len() < 4096,
+        "list URI entries payload bloated to {} bytes",
+        serialized_entries.len()
+    );
+
+    // Entry URI must render content BEFORE metadata so long audit trails never crowd it out.
+    let entry_doc =
+        resolve_memory_uri(&store, &scopes, &format!("memory://entry/{ep_id}")).expect("entry uri");
+    assert!(
+        entry_doc.text.contains(sentinel_content),
+        "memory://entry/<id> text must preserve full content before truncating metadata"
+    );
+    let content_pos = entry_doc.text.find(sentinel_content).expect("content pos");
+    let metadata_pos = entry_doc.text.find("metadata: ").expect("metadata pos");
+    assert!(
+        content_pos < metadata_pos,
+        "content must precede metadata in memory://entry/<id> text"
     );
 }

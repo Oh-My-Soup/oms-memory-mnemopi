@@ -446,6 +446,14 @@ fn episode_to_uri_entry(
         Some(limit) => truncate_utf8_bytes(&episode.content, limit, "…"),
         None => (episode.content, false),
     };
+    let mut metadata = episode.metadata;
+    // Omit potentially large edit audit trails from multi-entry list payloads so
+    // `entries` stays compact alongside the bounded `text` preview.
+    if preview_limit.is_some() {
+        if let serde_json::Value::Object(ref mut map) = metadata {
+            map.remove("audit_trail");
+        }
+    }
     Ok((
         MemoryUriEntry {
             id,
@@ -459,7 +467,7 @@ fn episode_to_uri_entry(
             access_count: episode.access_count,
             invalidated: episode.invalidated,
             score,
-            metadata: episode.metadata,
+            metadata,
         },
         clipped,
     ))
@@ -495,8 +503,10 @@ pub fn resolve_memory_uri(
 
             let (entry, _) = episode_to_uri_entry(episode, None, None)?;
             let metadata_line = serde_json::to_string(&entry.metadata)?;
+            // Place content before metadata so a long audit trail cannot crowd out the memory
+            // text before the 64 KiB output cap.
             let rendered = format!(
-                "---\nid: {}\nuri: {}\nscope_key: {}\ntier: {}\nimportance: {:.4}\ncreated_at_ms: {}\ninvalidated: {}\nmetadata: {}\n---\n\n{}",
+                "---\nid: {}\nuri: {}\nscope_key: {}\ntier: {}\nimportance: {:.4}\ncreated_at_ms: {}\ninvalidated: {}\n---\n\n{}\n\nmetadata: {}",
                 entry.id,
                 entry.uri,
                 entry.scope_key,
@@ -504,8 +514,8 @@ pub fn resolve_memory_uri(
                 entry.importance,
                 entry.created_at_ms,
                 entry.invalidated,
-                metadata_line,
                 entry.content,
+                metadata_line,
             );
             let (bounded_text, truncated) =
                 truncate_utf8_bytes(&rendered, MAX_URI_OUTPUT_BYTES, "\n… [truncated]");
@@ -579,7 +589,7 @@ pub fn resolve_memory_uri(
                 ..RecallOptions::default()
             };
             let filter = RecallFilter {
-                require_non_temporal_voice: true,
+                require_grounded_voice: true,
                 ..RecallFilter::default()
             };
 

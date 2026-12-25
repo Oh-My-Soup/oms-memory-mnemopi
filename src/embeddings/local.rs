@@ -553,7 +553,6 @@ impl LocalDaemonEmbeddingRunner {
                         response.status,
                         &response.headers,
                         clock.now_unix_ms(),
-                        &policy,
                     ) {
                         RetryableHttpOutcome::Success => {
                             match parse_local_daemon_response(

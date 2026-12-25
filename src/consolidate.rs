@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub(crate) use self::edit::{
-    EpisodeUpdate, forget_episode_tx, invalidate_episode_tx, update_episode_tx,
+    EpisodeContentUpdate, EpisodeUpdate, forget_episode_tx, invalidate_episode_tx,
+    strip_stale_content_metadata, update_episode_tx,
 };
 use crate::{
     beliefs::{BeliefAuthority, BeliefLedger, BeliefObservation, BeliefRecord},
@@ -37,7 +38,6 @@ pub(crate) struct BeliefRecordCtx<'a> {
     pub(crate) content: &'a str,
     pub(crate) authority: BeliefAuthority,
     pub(crate) timestamp_ms: u64,
-    pub(crate) skip_claim_key: Option<&'a str>,
 }
 
 /// Input for staging a working-memory item awaiting consolidation.
@@ -417,7 +417,6 @@ pub(crate) fn consolidate_with_promoted_map(
             content: &episode.content,
             authority: BeliefAuthority::User,
             timestamp_ms: episode.created_at_ms,
-            skip_claim_key: None,
         };
         let (recorded, contradictions) = record_extracted_beliefs_tx(&tx, &belief_ctx, &relations)?;
         report.beliefs_recorded = report.beliefs_recorded.saturating_add(recorded);
@@ -492,9 +491,6 @@ pub(crate) fn record_extracted_beliefs_tx(
             continue;
         }
         let claim_key = format!("{subject_key}:{}", rel.predicate);
-        if ctx.skip_claim_key == Some(claim_key.as_str()) {
-            continue;
-        }
         let outcome = BeliefLedger::observe_tx(
             tx,
             BeliefObservation {
@@ -528,17 +524,38 @@ pub fn edit_memory(
             new_content,
             new_embedding,
         } => {
+            if new_content.trim().is_empty() {
+                return Err(MnemopiError::InvalidArgument(
+                    "updated episode content must not be empty".to_owned(),
+                ));
+            }
             let now_ms = now_unix_ms();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let existing = get_episode_conn(&tx, &episode_id)?.ok_or_else(|| {
                 MnemopiError::NotFound(format!("episode `{episode_id}` not found"))
             })?;
+            let content_changed = new_content != existing.content;
+            let mut new_metadata = existing.metadata.clone();
+            if content_changed {
+                if let serde_json::Value::Object(ref mut map) = new_metadata {
+                    strip_stale_content_metadata(map);
+                }
+            }
+            let content_update = if content_changed || new_embedding.is_some() {
+                Some(EpisodeContentUpdate {
+                    new_content: &new_content,
+                    new_embedding: new_embedding.as_deref(),
+                    recalled_text: None,
+                    belief_authority: BeliefAuthority::User,
+                    explicit_belief_claim_key: None,
+                })
+            } else {
+                None
+            };
             let update = EpisodeUpdate {
-                new_content: &new_content,
+                content: content_update,
                 new_importance: existing.importance,
-                new_embedding: new_embedding.as_deref(),
-                new_metadata: &existing.metadata,
-                recalled_text: None,
+                new_metadata: &new_metadata,
                 now_ms,
             };
             update_episode_tx(&tx, &existing, &update)?;
@@ -622,11 +639,14 @@ pub(crate) fn reflect_with_exchanges(
     let include_exchanges = exchanges.include_exchanges();
     let episodes =
         recall_with_exchanges_filtered(conn, scope_key, query, options, exchanges, filter)?;
-    let active_beliefs = BeliefLedger::list_active_beliefs(conn, scope_key)?;
 
-    let ep_ids: BTreeSet<&str> = episodes.iter().map(|hit| hit.episode.id.as_str()).collect();
+    let ep_id_list: Vec<&str> = episodes.iter().map(|hit| hit.episode.id.as_str()).collect();
+    let ep_ids: BTreeSet<&str> = ep_id_list.iter().copied().collect();
+    let active_beliefs =
+        BeliefLedger::list_active_beliefs_for_episodes(conn, scope_key, &ep_id_list)?;
+
     let mut triples = Vec::new();
-    {
+    if !ep_ids.is_empty() {
         let mut stmt = conn.prepare(
             "SELECT t.id, t.scope_key, t.episode_id, t.subject, t.predicate, t.object,
                     t.weight, t.created_at_ms
@@ -656,7 +676,7 @@ pub(crate) fn reflect_with_exchanges(
         )?;
         for row in rows {
             let triple = row?;
-            if ep_ids.is_empty() || ep_ids.contains(triple.episode_id.as_str()) {
+            if ep_ids.contains(triple.episode_id.as_str()) {
                 triples.push(triple);
             }
         }

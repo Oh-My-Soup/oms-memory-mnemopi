@@ -226,7 +226,8 @@ async fn http_ok_malformed_embedding_json_scrubs_credentials_and_opaque_broker_s
     let broker = Arc::new(
         ScopedHttpCredentialBroker::new(epochs)
             .expect("broker")
-            .with_redactor(redactor),
+            .with_redactor(redactor)
+            .expect("attach redactor"),
     );
     let handle = SecretHandleId::new("opaque-embed-key").expect("handle");
     register_embedding_secret(&broker, handle.clone(), opaque_secret, &base_url)

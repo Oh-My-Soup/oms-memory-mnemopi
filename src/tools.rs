@@ -65,33 +65,25 @@ pub struct MemoryToolScopes {
 }
 
 impl MemoryToolScopes {
-    /// Construct a scope binding with no active project (only `UserGlobal` is available).
-    pub const fn global_only() -> Self {
-        Self { project: None }
-    }
-
-    /// Construct a scope binding from a runtime [`ExecutionContextScope`], treating
-    /// [`ExecutionContextScope::UserGlobal`] as having no active project.
-    pub fn from_context_scope(scope: ExecutionContextScope) -> Self {
-        if scope == ExecutionContextScope::UserGlobal {
-            Self { project: None }
-        } else {
-            Self {
+    /// Construct a scope binding from a runtime [`ExecutionContextScope`], accepting only
+    /// [`ExecutionContextScope::UserGlobal`] (no active project) or
+    /// [`ExecutionContextScope::Project`] (`CS-34`).
+    ///
+    /// Rejects [`ExecutionContextScope::Session`] and [`ExecutionContextScope::Profile`] so
+    /// project-scoped tool calls never silently read or write a session- or profile-scoped key.
+    pub fn from_context_scope(scope: ExecutionContextScope) -> Result<Self, MnemopiError> {
+        match scope {
+            ExecutionContextScope::UserGlobal => Ok(Self { project: None }),
+            ExecutionContextScope::Project { .. } => Ok(Self {
                 project: Some(scope),
+            }),
+            ExecutionContextScope::Session { .. } | ExecutionContextScope::Profile { .. } => {
+                Err(MnemopiError::InvalidArgument(format!(
+                    "memory tools require ExecutionContextScope::Project or UserGlobal, got `{}`",
+                    scope_key(&scope)
+                )))
             }
         }
-    }
-
-    /// Construct a scope binding with an explicit non-global project scope.
-    pub fn with_project(project: ExecutionContextScope) -> Result<Self, MnemopiError> {
-        if project == ExecutionContextScope::UserGlobal {
-            return Err(MnemopiError::InvalidArgument(
-                "project scope must not be ExecutionContextScope::UserGlobal".to_owned(),
-            ));
-        }
-        Ok(Self {
-            project: Some(project),
-        })
     }
 
     /// Borrow the active project scope, if one exists.

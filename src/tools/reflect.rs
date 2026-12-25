@@ -16,7 +16,7 @@ use super::{
     run_blocking_tool, truncate_utf8_bytes, validate_query, validate_text_field,
 };
 use crate::{
-    beliefs::{BeliefLedger, BeliefRecord, BeliefStatus},
+    beliefs::{BeliefLedger, BeliefRecord},
     consolidate::reflect_with_exchanges,
     db::{MnemopiStore, TripleRecord},
     recall::{Exchanges, RecallFilter, RecallHit, RecallOptions},
@@ -181,7 +181,7 @@ impl Tool for MemoryReflectTool {
                 ..RecallOptions::default()
             };
             let filter = RecallFilter {
-                require_non_temporal_voice: true,
+                require_grounded_voice: true,
                 ..RecallFilter::default()
             };
 
@@ -207,6 +207,28 @@ impl Tool for MemoryReflectTool {
                         &filter,
                     )
                     .map_err(SdkError::from)?;
+                    let scope_ep_ids: Vec<&str> = summary
+                        .episodes
+                        .iter()
+                        .map(|hit| hit.episode.id.as_str())
+                        .collect();
+                    let scope_claim_keys: Vec<&str> = summary
+                        .active_beliefs
+                        .iter()
+                        .map(|belief| belief.claim_key.as_str())
+                        .collect();
+                    if include_history && !scope_ep_ids.is_empty() {
+                        let history = BeliefLedger::list_historical_beliefs_for_episodes_or_claims(
+                            &conn,
+                            &skey,
+                            &scope_ep_ids,
+                            &scope_claim_keys,
+                        )
+                        .map_err(SdkError::from)?;
+                        for belief in history {
+                            historical_beliefs.push((logical_scope, belief));
+                        }
+                    }
                     for hit in summary.episodes {
                         episodes.push((logical_scope, hit));
                     }
@@ -215,15 +237,6 @@ impl Tool for MemoryReflectTool {
                     }
                     for triple in summary.triples {
                         triples.push((logical_scope, triple));
-                    }
-                    if include_history {
-                        let all_beliefs = BeliefLedger::list_beliefs(&conn, &skey)
-                            .map_err(SdkError::from)?;
-                        for belief in all_beliefs {
-                            if belief.status != BeliefStatus::Active {
-                                historical_beliefs.push((logical_scope, belief));
-                            }
-                        }
                     }
                 }
             }

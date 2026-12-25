@@ -518,7 +518,6 @@ impl OpenAiCompatibleEmbeddingProvider {
                         response.status,
                         &response.headers,
                         clock.now_unix_ms(),
-                        &policy,
                     ) {
                         RetryableHttpOutcome::Success => {
                             match parse_openai_embeddings_response_with_broker(

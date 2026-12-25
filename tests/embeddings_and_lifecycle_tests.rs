@@ -289,7 +289,8 @@ async fn openai_compatible_embeddings_batches_requests_injects_brokered_bearer_a
     let broker = Arc::new(
         ScopedHttpCredentialBroker::new(epochs)
             .expect("broker")
-            .with_redactor(redactor),
+            .with_redactor(redactor)
+            .expect("attach redactor"),
     );
     let handle = SecretHandleId::new("openai-embed-key").expect("handle");
     register_embedding_secret(&broker, handle.clone(), secret_value, &base_url)
@@ -394,7 +395,8 @@ async fn openai_compatible_embeddings_refuses_redirects_scrubs_secrets_and_fence
     let broker = Arc::new(
         ScopedHttpCredentialBroker::new(epochs.clone())
             .expect("broker")
-            .with_redactor(redactor),
+            .with_redactor(redactor)
+            .expect("attach redactor"),
     );
     let handle = SecretHandleId::new("embed-redirect-test").expect("handle");
     register_embedding_secret(&broker, handle.clone(), secret_value, &base_url)

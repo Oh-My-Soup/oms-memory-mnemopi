@@ -28,7 +28,6 @@ use crate::{
         tokenize_words, u64_to_i64,
     },
     rewards::RewardLedger,
-    tools::extract_episode_tags,
 };
 
 /// How many retained conversation exchanges may appear in a recall or reflection (`CS-83`).
@@ -63,31 +62,9 @@ pub(crate) struct RecallFilter {
     pub(crate) min_importance: Option<f64>,
     pub(crate) min_created_at_ms: Option<u64>,
     pub(crate) tags: Vec<String>,
-    /// When `true`, drop hits surfaced solely by the `Temporal` recency voice so explicit
-    /// tool/URI queries return empty when nothing actually matches the query.
-    pub(crate) require_non_temporal_voice: bool,
-}
-
-impl RecallFilter {
-    pub(crate) fn matches_episode(&self, episode: &Episode) -> bool {
-        if let Some(min_imp) = self.min_importance {
-            if episode.importance < min_imp {
-                return false;
-            }
-        }
-        if let Some(min_ts) = self.min_created_at_ms {
-            if episode.created_at_ms < min_ts {
-                return false;
-            }
-        }
-        if !self.tags.is_empty() {
-            let ep_tags = extract_episode_tags(&episode.metadata);
-            if !self.tags.iter().any(|wanted| ep_tags.contains(wanted)) {
-                return false;
-            }
-        }
-        true
-    }
+    /// When `true`, keep only hits surfaced by a grounded lexical or structured voice
+    /// (`Fts`, `Graph`, or `Fact`), excluding `Temporal`-only and hash-ngram `Vector`-only hits.
+    pub(crate) require_grounded_voice: bool,
 }
 
 /// Standard RRF constant (`1 / (k + rank)`), matching `POLYPHONIC_RRF_K = 60`.
@@ -547,10 +524,13 @@ pub(crate) fn polyphonic_recall_candidates(
 
     let mut hydrated = Vec::with_capacity(fused.len());
     for (episode_id, (rrf_score, voice_scores)) in fused {
-        if filter.require_non_temporal_voice
-            && !voice_scores
-                .keys()
-                .any(|voice| *voice != PolyphonicVoice::Temporal)
+        if filter.require_grounded_voice
+            && !voice_scores.keys().any(|voice| {
+                matches!(
+                    voice,
+                    PolyphonicVoice::Fts | PolyphonicVoice::Graph | PolyphonicVoice::Fact
+                )
+            })
         {
             continue;
         }
@@ -558,9 +538,6 @@ pub(crate) fn polyphonic_recall_candidates(
             continue;
         };
         if episode.forgotten || episode.invalidated || episode.scope_key != scope_key {
-            continue;
-        }
-        if !filter.matches_episode(&episode) {
             continue;
         }
         // Facts and triples can belong to a retained exchange too.
