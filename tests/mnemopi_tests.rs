@@ -666,7 +666,7 @@ async fn test_5_oms_sdk_memory_system_compliance_and_hard_delete() {
     let manifest_src = include_str!("../oms-module.toml");
     let manifest = ModuleManifest::from_toml_str(manifest_src).expect("valid oms-module.toml");
     assert_eq!(manifest.module_id.as_str(), "oms/memory-mnemopi");
-    assert_eq!(manifest.interfaces.len(), 1);
+    assert_eq!(manifest.interfaces.len(), 2);
 
     // Open file-backed WAL store in a unique temp directory.
     let tmp_dir = std::env::temp_dir().join(format!(

@@ -4,7 +4,10 @@
 
 mod voices;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+};
 
 use oms_contracts::SessionId;
 use oms_mnemopi_kernel::{
@@ -13,11 +16,11 @@ use oms_mnemopi_kernel::{
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-pub use self::voices::{fact_voice, fts_voice, graph_voice, temporal_voice, vector_voice};
 use self::voices::{
-    fact_voice_with_exchanges, fts_voice_excluding, graph_voice_with_exchanges,
-    temporal_voice_among, vector_voice_among,
+    SqlRecallFilter, fact_voice_filtered, fts_voice_filtered, graph_voice_filtered,
+    temporal_voice_filtered, vector_voice_filtered,
 };
+pub use self::voices::{fact_voice, fts_voice, graph_voice, temporal_voice, vector_voice};
 use crate::{
     beliefs::{BeliefLedger, EpisodeBeliefStatus},
     db::{
@@ -25,7 +28,67 @@ use crate::{
         tokenize_words, u64_to_i64,
     },
     rewards::RewardLedger,
+    tools::extract_episode_tags,
 };
+
+/// How many retained conversation exchanges may appear in a recall or reflection (`CS-83`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Exchanges {
+    /// Include retained exchanges without a separate cap.
+    All,
+    /// Include at most `n` retained exchanges, reserving remaining slots for durable memories.
+    AtMost(NonZeroUsize),
+    /// Exclude retained exchanges completely (`tier = 'exchange'`).
+    None,
+}
+
+impl Exchanges {
+    pub(crate) const fn include_exchanges(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(crate) const fn max_count(self) -> usize {
+        match self {
+            Self::All => usize::MAX,
+            Self::AtMost(limit) => limit.get(),
+            Self::None => 0,
+        }
+    }
+}
+
+/// Optional pre-selection filters pushed down into every retrieval voice before `VOICE_MAX_RESULTS`
+/// truncation and MMR diversity selection.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct RecallFilter {
+    pub(crate) min_importance: Option<f64>,
+    pub(crate) min_created_at_ms: Option<u64>,
+    pub(crate) tags: Vec<String>,
+    /// When `true`, drop hits surfaced solely by the `Temporal` recency voice so explicit
+    /// tool/URI queries return empty when nothing actually matches the query.
+    pub(crate) require_non_temporal_voice: bool,
+}
+
+impl RecallFilter {
+    pub(crate) fn matches_episode(&self, episode: &Episode) -> bool {
+        if let Some(min_imp) = self.min_importance {
+            if episode.importance < min_imp {
+                return false;
+            }
+        }
+        if let Some(min_ts) = self.min_created_at_ms {
+            if episode.created_at_ms < min_ts {
+                return false;
+            }
+        }
+        if !self.tags.is_empty() {
+            let ep_tags = extract_episode_tags(&episode.metadata);
+            if !self.tags.iter().any(|wanted| ep_tags.contains(wanted)) {
+                return false;
+            }
+        }
+        true
+    }
+}
 
 /// Standard RRF constant (`1 / (k + rank)`), matching `POLYPHONIC_RRF_K = 60`.
 pub const POLYPHONIC_RRF_K: f64 = 60.0;
@@ -383,51 +446,63 @@ pub fn polyphonic_recall(
     query: &str,
     options: &RecallOptions,
 ) -> Result<Vec<RecallHit>, MnemopiError> {
-    recall_with_few_exchanges(conn, scope_key, query, options, usize::MAX)
+    recall_with_exchanges_filtered(
+        conn,
+        scope_key,
+        query,
+        options,
+        Exchanges::All,
+        &RecallFilter::default(),
+    )
 }
 
-/// [`polyphonic_recall`] with at most `max_exchanges` retained exchanges. Other memories get the
-/// places that are left.
-pub(crate) fn recall_with_few_exchanges(
+/// [`polyphonic_recall`] parameterized by exchange allowance and pre-selection [`RecallFilter`]
+/// pushed into every voice query before `VOICE_MAX_RESULTS` and MMR selection.
+pub(crate) fn recall_with_exchanges_filtered(
     conn: &mut Connection,
     scope_key: &str,
     query: &str,
     options: &RecallOptions,
-    max_exchanges: usize,
+    exchanges: Exchanges,
+    filter: &RecallFilter,
 ) -> Result<Vec<RecallHit>, MnemopiError> {
     if options.top_k == 0 {
         return Ok(Vec::new());
     }
     let now_ms = options.now_ms.unwrap_or_else(now_unix_ms);
-    let include_exchanges = max_exchanges > 0;
+    let include_exchanges = exchanges.include_exchanges();
+    let sql_filter = SqlRecallFilter::from_filter(filter)?;
 
-    let matches = fts_voice_excluding(
+    let matches = fts_voice_filtered(
         conn,
         scope_key,
         query,
         options.exclude_session,
         include_exchanges,
+        &sql_filter,
     )?;
     // A scope has many retained exchanges. Recency or a loose vector match alone would add
     // unrelated talk to every prompt, so one of the words has to match. The others are left out
     // here already. Memories that were stored on purpose need no matching word, and exchanges do
     // not take their places.
-    let v_vec = vector_voice_among(
+    let v_vec = vector_voice_filtered(
         conn,
         scope_key,
         query,
         options.query_embedding.as_deref(),
         options.min_vector_cosine,
         Some(&matches.exchange_ids),
+        &sql_filter,
     )?;
-    let v_graph = graph_voice_with_exchanges(conn, scope_key, query, include_exchanges)?;
-    let v_fact = fact_voice_with_exchanges(conn, scope_key, query, include_exchanges)?;
-    let v_temporal = temporal_voice_among(
+    let v_graph = graph_voice_filtered(conn, scope_key, query, include_exchanges, &sql_filter)?;
+    let v_fact = fact_voice_filtered(conn, scope_key, query, include_exchanges, &sql_filter)?;
+    let v_temporal = temporal_voice_filtered(
         conn,
         scope_key,
         now_ms,
         options.temporal_decay_days,
         Some(&matches.exchange_ids),
+        &sql_filter,
     )?;
 
     let fused = combine_voices_rrf(
@@ -448,10 +523,20 @@ pub(crate) fn recall_with_few_exchanges(
 
     let mut hydrated = Vec::with_capacity(fused.len());
     for (episode_id, (rrf_score, voice_scores)) in fused {
+        if filter.require_non_temporal_voice
+            && !voice_scores
+                .keys()
+                .any(|voice| *voice != PolyphonicVoice::Temporal)
+        {
+            continue;
+        }
         let Some(episode) = get_episode_conn(conn, &episode_id)? else {
             continue;
         };
         if episode.forgotten || episode.invalidated || episode.scope_key != scope_key {
+            continue;
+        }
+        if !filter.matches_episode(&episode) {
             continue;
         }
         // Facts and triples can belong to a retained exchange too.
@@ -525,7 +610,7 @@ pub(crate) fn recall_with_few_exchanges(
         |(hit, _)| hit.score,
         |(_, lhs), (_, rhs)| word_set_similarity(lhs, rhs),
         |(hit, _)| hit.episode.tier == EXCHANGE_TIER,
-        max_exchanges,
+        exchanges.max_count(),
     )
     .into_iter()
     .map(|(hit, _)| hit)

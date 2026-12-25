@@ -7,13 +7,41 @@ use rusqlite::{Connection, params};
 
 use super::{
     DEFAULT_TEMPORAL_DECAY_DAYS, GRAPH_VOICE_MAX_DEPTH, GRAPH_VOICE_MAX_FRONTIER, PolyphonicVoice,
-    VOICE_MAX_RESULTS, VoiceHit,
+    RecallFilter, VOICE_MAX_RESULTS, VoiceHit,
 };
 use crate::db::{
     DEFAULT_EMBEDDING_DIM, EXCHANGE_TIER, MnemopiError, canonical_text, cosine_similarity,
     hash_ngram_embed, map_episode_row, normalize_vector, sanitize_finite_f64, tokenize_words,
     u64_to_i64,
 };
+
+/// Pre-serialized SQL parameters for [`RecallFilter`] pushed into every voice query before
+/// `VOICE_MAX_RESULTS` truncation and MMR selection.
+#[derive(Debug, Clone, Default)]
+pub(super) struct SqlRecallFilter {
+    min_importance: Option<f64>,
+    min_created_at_ms: Option<i64>,
+    tags_json: Option<String>,
+}
+
+impl SqlRecallFilter {
+    pub(super) fn from_filter(filter: &RecallFilter) -> Result<Self, MnemopiError> {
+        let min_created_at_ms = filter
+            .min_created_at_ms
+            .map(|ts| u64_to_i64(ts, "min_created_at_ms"))
+            .transpose()?;
+        let tags_json = if filter.tags.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&filter.tags)?)
+        };
+        Ok(Self {
+            min_importance: filter.min_importance,
+            min_created_at_ms,
+            tags_json,
+        })
+    }
+}
 
 /// Distinct words of a query that the full-text voice searches for. A query can be a long prompt.
 const FTS_MAX_QUERY_TERMS: usize = 64;
@@ -38,7 +66,15 @@ pub fn fts_voice(
     scope_key: &str,
     query: &str,
 ) -> Result<Vec<VoiceHit>, MnemopiError> {
-    let mut hits = fts_voice_excluding(conn, scope_key, query, None, true)?.hits;
+    let mut hits = fts_voice_filtered(
+        conn,
+        scope_key,
+        query,
+        None,
+        true,
+        &SqlRecallFilter::default(),
+    )?
+    .hits;
     hits.truncate(VOICE_MAX_RESULTS);
     Ok(hits)
 }
@@ -52,18 +88,18 @@ pub(super) struct FtsMatches {
     pub(super) exchange_ids: Vec<String>,
 }
 
-/// [`fts_voice`] without the retained exchanges of `exclude_session`. The other exchanges do not
-/// take the places of the memories that were stored on purpose.
+/// [`fts_voice`] with session exclusion, exchange filtering, and pre-selection [`SqlRecallFilter`].
 #[expect(
     clippy::cast_precision_loss,
     reason = "a rank is at most twice VOICE_MAX_RESULTS, which is 64"
 )]
-pub(super) fn fts_voice_excluding(
+pub(super) fn fts_voice_filtered(
     conn: &Connection,
     scope_key: &str,
     query: &str,
     exclude_session: Option<SessionId>,
     include_exchanges: bool,
+    filter: &SqlRecallFilter,
 ) -> Result<FtsMatches, MnemopiError> {
     let mut tokens = tokenize_words(query);
     // Common words match almost every exchange. A query of nothing else searches only the memories
@@ -105,6 +141,18 @@ pub(super) fn fts_voice_excluding(
            AND (e.tier != ?3
                 OR (?4 AND (?5 IS NULL
                             OR json_extract(e.metadata_json, '$.session_id') IS NOT ?5)))
+           AND (?6 IS NULL OR e.importance >= ?6)
+           AND (?7 IS NULL OR e.created_at_ms >= ?7)
+           AND (?8 IS NULL OR (
+                json_valid(e.metadata_json)
+                AND json_type(e.metadata_json, '$.tags') = 'array'
+                AND EXISTS (
+                    SELECT 1
+                    FROM json_each(e.metadata_json, '$.tags') jt
+                    WHERE jt.type = 'text'
+                      AND lower(trim(CAST(jt.value AS TEXT))) IN (SELECT value FROM json_each(?8))
+                )
+           ))
          ORDER BY bm25_rank ASC, e.id ASC",
     )?;
     let excluded_id = exclude_session
@@ -116,7 +164,10 @@ pub(super) fn fts_voice_excluding(
             scope_key,
             EXCHANGE_TIER,
             include_exchanges && has_content_words,
-            excluded_id
+            excluded_id,
+            filter.min_importance,
+            filter.min_created_at_ms,
+            filter.tags_json,
         ],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
     )?;
@@ -154,18 +205,26 @@ pub fn vector_voice(
     query_embedding: Option<&[f32]>,
     min_cosine: f64,
 ) -> Result<Vec<VoiceHit>, MnemopiError> {
-    vector_voice_among(conn, scope_key, query, query_embedding, min_cosine, None)
+    vector_voice_filtered(
+        conn,
+        scope_key,
+        query,
+        query_embedding,
+        min_cosine,
+        None,
+        &SqlRecallFilter::default(),
+    )
 }
 
-/// [`vector_voice`] with only those retained exchanges whose IDs are in `exchange_ids`, in addition
-/// to [`VOICE_MAX_RESULTS`] other memories. `None` allows all exchanges, but not in addition.
-pub(super) fn vector_voice_among(
+/// [`vector_voice`] with exchange filtering and pre-selection [`SqlRecallFilter`].
+pub(super) fn vector_voice_filtered(
     conn: &Connection,
     scope_key: &str,
     query: &str,
     query_embedding: Option<&[f32]>,
     min_cosine: f64,
     exchange_ids: Option<&[String]>,
+    filter: &SqlRecallFilter,
 ) -> Result<Vec<VoiceHit>, MnemopiError> {
     let max_results = VOICE_MAX_RESULTS + exchange_ids.map_or(0, <[String]>::len);
     let exchange_ids = exchange_ids.map(serde_json::to_string).transpose()?;
@@ -191,10 +250,29 @@ pub(super) fn vector_voice_among(
                 content_digest, blob_ref, metadata_json
          FROM episodic_memory
          WHERE scope_key = ?1 AND forgotten = 0 AND invalidated = 0
-           AND (?2 IS NULL OR tier != ?3 OR id IN (SELECT value FROM json_each(?2)))",
+           AND (?2 IS NULL OR tier != ?3 OR id IN (SELECT value FROM json_each(?2)))
+           AND (?4 IS NULL OR importance >= ?4)
+           AND (?5 IS NULL OR created_at_ms >= ?5)
+           AND (?6 IS NULL OR (
+                json_valid(metadata_json)
+                AND json_type(metadata_json, '$.tags') = 'array'
+                AND EXISTS (
+                    SELECT 1
+                    FROM json_each(metadata_json, '$.tags') jt
+                    WHERE jt.type = 'text'
+                      AND lower(trim(CAST(jt.value AS TEXT))) IN (SELECT value FROM json_each(?6))
+                )
+           ))",
     )?;
     let rows = stmt.query_map(
-        params![scope_key, exchange_ids, EXCHANGE_TIER],
+        params![
+            scope_key,
+            exchange_ids,
+            EXCHANGE_TIER,
+            filter.min_importance,
+            filter.min_created_at_ms,
+            filter.tags_json,
+        ],
         map_episode_row,
     )?;
 
@@ -270,18 +348,19 @@ pub fn graph_voice(
     scope_key: &str,
     query: &str,
 ) -> Result<Vec<VoiceHit>, MnemopiError> {
-    graph_voice_with_exchanges(conn, scope_key, query, true)
+    graph_voice_filtered(conn, scope_key, query, true, &SqlRecallFilter::default())
 }
 
 #[expect(
     clippy::cast_precision_loss,
     reason = "depth is at most GRAPH_VOICE_MAX_DEPTH (2)"
 )]
-pub(super) fn graph_voice_with_exchanges(
+pub(super) fn graph_voice_filtered(
     conn: &Connection,
     scope_key: &str,
     query: &str,
     include_exchanges: bool,
+    filter: &SqlRecallFilter,
 ) -> Result<Vec<VoiceHit>, MnemopiError> {
     let seeds = query_seed_terms(query);
     if seeds.is_empty() {
@@ -296,11 +375,30 @@ pub(super) fn graph_voice_with_exchanges(
            AND e.scope_key = ?1
            AND e.forgotten = 0
            AND e.invalidated = 0
-           AND (?2 OR e.tier != ?3)",
+           AND (?2 OR e.tier != ?3)
+           AND (?4 IS NULL OR e.importance >= ?4)
+           AND (?5 IS NULL OR e.created_at_ms >= ?5)
+           AND (?6 IS NULL OR (
+                json_valid(e.metadata_json)
+                AND json_type(e.metadata_json, '$.tags') = 'array'
+                AND EXISTS (
+                    SELECT 1
+                    FROM json_each(e.metadata_json, '$.tags') jt
+                    WHERE jt.type = 'text'
+                      AND lower(trim(CAST(jt.value AS TEXT))) IN (SELECT value FROM json_each(?6))
+                )
+           ))",
     )?;
     let all_triples: Vec<(String, String, String, f64)> = stmt
         .query_map(
-            params![scope_key, include_exchanges, EXCHANGE_TIER],
+            params![
+                scope_key,
+                include_exchanges,
+                EXCHANGE_TIER,
+                filter.min_importance,
+                filter.min_created_at_ms,
+                filter.tags_json,
+            ],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -414,14 +512,15 @@ pub fn fact_voice(
     scope_key: &str,
     query: &str,
 ) -> Result<Vec<VoiceHit>, MnemopiError> {
-    fact_voice_with_exchanges(conn, scope_key, query, true)
+    fact_voice_filtered(conn, scope_key, query, true, &SqlRecallFilter::default())
 }
 
-pub(super) fn fact_voice_with_exchanges(
+pub(super) fn fact_voice_filtered(
     conn: &Connection,
     scope_key: &str,
     query: &str,
     include_exchanges: bool,
+    filter: &SqlRecallFilter,
 ) -> Result<Vec<VoiceHit>, MnemopiError> {
     let seeds = query_seed_terms(query);
     if seeds.is_empty() {
@@ -436,10 +535,29 @@ pub(super) fn fact_voice_with_exchanges(
            AND e.scope_key = ?1
            AND e.forgotten = 0
            AND e.invalidated = 0
-           AND (?2 OR e.tier != ?3)",
+           AND (?2 OR e.tier != ?3)
+           AND (?4 IS NULL OR e.importance >= ?4)
+           AND (?5 IS NULL OR e.created_at_ms >= ?5)
+           AND (?6 IS NULL OR (
+                json_valid(e.metadata_json)
+                AND json_type(e.metadata_json, '$.tags') = 'array'
+                AND EXISTS (
+                    SELECT 1
+                    FROM json_each(e.metadata_json, '$.tags') jt
+                    WHERE jt.type = 'text'
+                      AND lower(trim(CAST(jt.value AS TEXT))) IN (SELECT value FROM json_each(?6))
+                )
+           ))",
     )?;
     let rows = stmt.query_map(
-        params![scope_key, include_exchanges, EXCHANGE_TIER],
+        params![
+            scope_key,
+            include_exchanges,
+            EXCHANGE_TIER,
+            filter.min_importance,
+            filter.min_created_at_ms,
+            filter.tags_json,
+        ],
         |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -500,23 +618,29 @@ pub fn temporal_voice(
     now_ms: u64,
     decay_days: f64,
 ) -> Result<Vec<VoiceHit>, MnemopiError> {
-    temporal_voice_among(conn, scope_key, now_ms, decay_days, None)
+    temporal_voice_filtered(
+        conn,
+        scope_key,
+        now_ms,
+        decay_days,
+        None,
+        &SqlRecallFilter::default(),
+    )
 }
 
-/// [`temporal_voice`] with only those retained exchanges whose IDs are in `exchange_ids`, in
-/// addition to [`VOICE_MAX_RESULTS`] other memories. `None` allows all exchanges, but not in
-/// addition.
+/// [`temporal_voice`] with exchange filtering and pre-selection [`SqlRecallFilter`].
 #[expect(
     clippy::cast_possible_wrap,
     clippy::cast_precision_loss,
     reason = "the limit is at most twice VOICE_MAX_RESULTS, and the age in milliseconds only feeds an approximate decay weight"
 )]
-pub(super) fn temporal_voice_among(
+pub(super) fn temporal_voice_filtered(
     conn: &Connection,
     scope_key: &str,
     now_ms: u64,
     decay_days: f64,
     exchange_ids: Option<&[String]>,
+    filter: &SqlRecallFilter,
 ) -> Result<Vec<VoiceHit>, MnemopiError> {
     let max_results = VOICE_MAX_RESULTS + exchange_ids.map_or(0, <[String]>::len);
     let exchange_ids = exchange_ids.map(serde_json::to_string).transpose()?;
@@ -530,11 +654,31 @@ pub(super) fn temporal_voice_among(
          FROM episodic_memory
          WHERE scope_key = ?1 AND forgotten = 0 AND invalidated = 0
            AND (?3 IS NULL OR tier != ?4 OR id IN (SELECT value FROM json_each(?3)))
+           AND (?5 IS NULL OR importance >= ?5)
+           AND (?6 IS NULL OR created_at_ms >= ?6)
+           AND (?7 IS NULL OR (
+                json_valid(metadata_json)
+                AND json_type(metadata_json, '$.tags') = 'array'
+                AND EXISTS (
+                    SELECT 1
+                    FROM json_each(metadata_json, '$.tags') jt
+                    WHERE jt.type = 'text'
+                      AND lower(trim(CAST(jt.value AS TEXT))) IN (SELECT value FROM json_each(?7))
+                )
+           ))
          ORDER BY created_at_ms DESC, id ASC
          LIMIT ?2",
     )?;
     let rows = stmt.query_map(
-        params![scope_key, max_results as i64, exchange_ids, EXCHANGE_TIER],
+        params![
+            scope_key,
+            max_results as i64,
+            exchange_ids,
+            EXCHANGE_TIER,
+            filter.min_importance,
+            filter.min_created_at_ms,
+            filter.tags_json,
+        ],
         |row| {
             Ok((
                 row.get::<_, String>(0)?,

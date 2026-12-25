@@ -1,33 +1,39 @@
-//! `MemoryRecallTool` (`memory_recall`) — 5-voice polyphonic episodic/semantic recall tool.
+//! `MemoryRecallTool` (`memory_recall`) — 5-voice polyphonic episodic/semantic recall tool
+//! with pre-selection SQL filtering across all voices.
 
 use std::fmt;
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalSeverity, CapabilitySpec, ContentBlock, ExecutionContextScope, MountMode,
-    SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
+    ApprovalSeverity, CapabilitySpec, ContentBlock, MountMode, SchedulingClass, SpeculationClass,
+    ToolDescriptor, ToolInvocation, ToolOutput,
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
 
 use super::{
-    MAX_MEMORY_QUERY_BYTES, MAX_PREVIEW_BYTES, MAX_TAG_BYTES, MAX_TAGS, MAX_TOOL_OUTPUT_BYTES,
-    MemoryEntryId, MemoryScope, MemoryScopeFilter, extract_episode_tags, memory_read_footprint,
-    normalize_tags, run_blocking_tool, truncate_utf8_bytes, validate_query,
+    EpisodeId, MAX_MEMORY_QUERY_BYTES, MAX_PREVIEW_BYTES, MAX_TOOL_OUTPUT_BYTES, MemoryScope,
+    MemoryScopeFilter, MemoryToolScopes, extract_episode_tags, memory_read_footprint,
+    normalize_tags,
+    retain::{MAX_TAG_BYTES, MAX_TAGS},
+    run_blocking_tool, truncate_utf8_bytes, validate_query,
 };
 use crate::{
     db::{MnemopiStore, now_unix_ms},
-    recall::{DEFAULT_TEMPORAL_DECAY_DAYS, RecallHit, RecallOptions, recall_with_few_exchanges},
+    recall::{
+        DEFAULT_TEMPORAL_DECAY_DAYS, Exchanges, RecallFilter, RecallHit, RecallOptions,
+        recall_with_exchanges_filtered,
+    },
 };
 
 /// Canonical tool identifier advertised by [`MemoryRecallTool`].
 pub const MEMORY_RECALL_TOOL_ID: &str = "memory_recall";
 
 /// Default `top_k` limit when callers omit it.
-pub const DEFAULT_RECALL_TOP_K: usize = 10;
+pub(crate) const DEFAULT_RECALL_TOP_K: usize = 10;
 
 /// Hard upper bound on `top_k` results returned by `memory_recall` (`CS-37`).
-pub const MAX_RECALL_TOP_K: usize = 50;
+pub(crate) const MAX_RECALL_TOP_K: usize = 50;
 
 /// Maximum recency window accepted in `max_age_days` and `temporal_decay_days` (10 years).
 const MAX_WINDOW_DAYS: f64 = 3650.0;
@@ -44,7 +50,7 @@ struct MemoryRecallInput {
     #[serde(default)]
     top_k: Option<usize>,
     #[serde(default)]
-    min_salience: Option<f64>,
+    min_importance: Option<f64>,
     #[serde(default)]
     max_age_days: Option<f64>,
     #[serde(default)]
@@ -59,25 +65,22 @@ struct MemoryRecallInput {
 #[derive(Clone)]
 pub struct MemoryRecallTool {
     store: MnemopiStore,
-    default_scope: ExecutionContextScope,
+    scopes: MemoryToolScopes,
 }
 
 impl fmt::Debug for MemoryRecallTool {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("MemoryRecallTool")
-            .field("default_scope", &self.default_scope)
+            .field("scopes", &self.scopes)
             .finish_non_exhaustive()
     }
 }
 
 impl MemoryRecallTool {
-    /// Construct a new [`MemoryRecallTool`] bound to `store` and `default_scope`.
-    pub const fn new(store: MnemopiStore, default_scope: ExecutionContextScope) -> Self {
-        Self {
-            store,
-            default_scope,
-        }
+    /// Construct a new [`MemoryRecallTool`] bound to `store` and `scopes`.
+    pub const fn new(store: MnemopiStore, scopes: MemoryToolScopes) -> Self {
+        Self { store, scopes }
     }
 }
 
@@ -90,16 +93,24 @@ struct ScopedRecallHit {
 struct ValidatedRecallInput {
     query: String,
     scope: MemoryScopeFilter,
+    targets: Vec<(MemoryScope, String)>,
     top_k: usize,
-    min_salience: Option<f64>,
+    min_importance: Option<f64>,
     max_age_ms: Option<u64>,
     decay_days: f64,
     filter_tags: Vec<String>,
     include_suppressed: bool,
 }
 
-fn validate_recall_input(input: MemoryRecallInput) -> Result<ValidatedRecallInput, SdkError> {
-    let query = validate_query(&input.query)?;
+fn validate_recall_input(
+    input: MemoryRecallInput,
+    scopes: &MemoryToolScopes,
+) -> Result<ValidatedRecallInput, SdkError> {
+    let query = validate_query(&input.query).map_err(SdkError::from)?;
+    let targets = input
+        .scope
+        .resolve_scope_targets(scopes)
+        .map_err(SdkError::from)?;
     let top_k = match input.top_k {
         None => DEFAULT_RECALL_TOP_K,
         Some(0) => {
@@ -115,10 +126,10 @@ fn validate_recall_input(input: MemoryRecallInput) -> Result<ValidatedRecallInpu
         Some(value) => value,
     };
 
-    if let Some(min_salience) = input.min_salience {
-        if !min_salience.is_finite() || !(0.0..=1.0).contains(&min_salience) {
+    if let Some(min_importance) = input.min_importance {
+        if !min_importance.is_finite() || !(0.0..=1.0).contains(&min_importance) {
             return Err(SdkError::InvalidArgument(
-                "memory_recall min_salience must be a finite number in [0.0, 1.0]".to_owned(),
+                "memory_recall min_importance must be a finite number in [0.0, 1.0]".to_owned(),
             ));
         }
     }
@@ -155,8 +166,9 @@ fn validate_recall_input(input: MemoryRecallInput) -> Result<ValidatedRecallInpu
     Ok(ValidatedRecallInput {
         query,
         scope: input.scope,
+        targets,
         top_k,
-        min_salience: input.min_salience,
+        min_importance: input.min_importance,
         max_age_ms,
         decay_days,
         filter_tags,
@@ -169,7 +181,7 @@ impl Tool for MemoryRecallTool {
     fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
             tool_id: MEMORY_RECALL_TOOL_ID.to_owned(),
-            description: "Search episodic and semantic memories using 5-voice polyphonic recall (FTS5, vector, 2-hop graph, facts, temporal decay) with scope (`project`, `global`, `both`), bounded `top_k`, recency, salience, and tag filters. Inspect full entries via `memory://entry/<id>` before editing.".to_owned(),
+            description: "Search episodic and semantic memories using 5-voice polyphonic recall (FTS5, vector, 2-hop graph, facts, temporal decay) with scope (`project`, `global`, `both`), bounded `top_k`, recency, importance, and tag filters applied before candidate ranking. Inspect full entries via `memory://entry/<id>` before editing.".to_owned(),
             input_schema_json: serde_json::json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -191,11 +203,11 @@ impl Tool for MemoryRecallTool {
                         "maximum": MAX_RECALL_TOP_K,
                         "description": "Maximum number of memories to return (defaults to 10, capped at 50)."
                     },
-                    "min_salience": {
+                    "min_importance": {
                         "type": "number",
                         "minimum": 0.0,
                         "maximum": 1.0,
-                        "description": "Optional minimum importance/salience filter in [0.0, 1.0]."
+                        "description": "Optional minimum importance filter in [0.0, 1.0]."
                     },
                     "max_age_days": {
                         "type": "number",
@@ -249,13 +261,14 @@ impl Tool for MemoryRecallTool {
         let ValidatedRecallInput {
             query,
             scope: scope_filter,
+            targets,
             top_k,
-            min_salience,
+            min_importance,
             max_age_ms,
             decay_days,
             filter_tags,
             include_suppressed,
-        } = validate_recall_input(input)?;
+        } = validate_recall_input(input, &self.scopes)?;
 
         ctx.progress
             .emit(
@@ -266,27 +279,24 @@ impl Tool for MemoryRecallTool {
             .await?;
 
         let store = self.store.clone();
-        let default_scope = self.default_scope.clone();
         run_blocking_tool(ctx.cancel, move |cancel| {
             let now_ms = now_unix_ms();
             let cutoff_ms = max_age_ms.map(|age| now_ms.saturating_sub(age));
-            let has_post_filters =
-                min_salience.is_some() || cutoff_ms.is_some() || !filter_tags.is_empty();
-            let fetch_limit = if has_post_filters {
-                MAX_RECALL_TOP_K
-            } else {
-                top_k
-            };
 
             let options = RecallOptions {
-                top_k: fetch_limit,
+                top_k,
                 now_ms: Some(now_ms),
                 temporal_decay_days: decay_days,
                 suppress_contradicted: !include_suppressed,
                 ..RecallOptions::default()
             };
+            let filter = RecallFilter {
+                min_importance,
+                min_created_at_ms: cutoff_ms,
+                tags: filter_tags,
+                require_non_temporal_voice: true,
+            };
 
-            let targets = scope_filter.resolve_scope_targets(&default_scope);
             let mut merged: Vec<ScopedRecallHit> = Vec::new();
             {
                 let mut conn = store.lock().map_err(SdkError::from)?;
@@ -296,25 +306,17 @@ impl Tool for MemoryRecallTool {
                             "memory_recall cancelled during execution".to_owned(),
                         ));
                     }
-                    let hits = recall_with_few_exchanges(&mut conn, &skey, &query, &options, 0)
-                        .map_err(SdkError::from)?;
+                    let hits = recall_with_exchanges_filtered(
+                        &mut conn,
+                        &skey,
+                        &query,
+                        &options,
+                        Exchanges::None,
+                        &filter,
+                    )
+                    .map_err(SdkError::from)?;
                     for hit in hits {
-                        if let Some(min_imp) = min_salience {
-                            if hit.episode.importance < min_imp {
-                                continue;
-                            }
-                        }
-                        if let Some(min_ts) = cutoff_ms {
-                            if hit.episode.created_at_ms < min_ts {
-                                continue;
-                            }
-                        }
                         let ep_tags = extract_episode_tags(&hit.episode.metadata);
-                        if !filter_tags.is_empty()
-                            && !filter_tags.iter().any(|wanted| ep_tags.contains(wanted))
-                        {
-                            continue;
-                        }
                         merged.push(ScopedRecallHit {
                             scope: logical_scope,
                             hit,
@@ -375,7 +377,7 @@ impl Tool for MemoryRecallTool {
             let mut details_hits = Vec::with_capacity(merged.len());
             for item in &merged {
                 let entry_id =
-                    MemoryEntryId::new(item.hit.episode.id.clone()).map_err(SdkError::from)?;
+                    EpisodeId::new(item.hit.episode.id.clone()).map_err(SdkError::from)?;
                 let uri = entry_id.memory_uri();
                 let (preview, clipped) =
                     truncate_utf8_bytes(&item.hit.episode.content, MAX_PREVIEW_BYTES, "…");
@@ -385,7 +387,7 @@ impl Tool for MemoryRecallTool {
                     format!(" tags=[{}]", item.tags.join(", "))
                 };
                 lines.push(format!(
-                    "- [{}] {} ({uri}) score={:.4} salience={:.2}{tag_suffix}\n  {preview}",
+                    "- [{}] {} ({uri}) score={:.4} importance={:.2}{tag_suffix}\n  {preview}",
                     item.scope, item.hit.episode.id, item.hit.score, item.hit.episode.importance
                 ));
                 details_hits.push(serde_json::json!({

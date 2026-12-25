@@ -1,23 +1,21 @@
-//! Internal `memory://` URI parser and bounded reader.
+//! Internal `memory://` URI parser and strictly scoped bounded reader (`CS-34`, `CS-37`).
 //!
 //! Supported URI forms (strictly validated, fail-closed on malformed syntax or traversal):
 //! - `memory://entry/<id>` — read a single non-forgotten memory entry with metadata header.
 //! - `memory://scope/<project|global>/recent[?limit=<1..=25>]` — list recent active entries.
 //! - `memory://search?q=<query>[&scope=<project|global|both>][&limit=<1..=25>]` — polyphonic search.
 
-use oms_contracts::ExecutionContextScope;
+use std::{fmt, str::FromStr};
+
 use rusqlite::params;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
-    db::{
-        EXCHANGE_TIER, Episode, MnemopiError, MnemopiStore, get_episode_conn, map_episode_row,
-        scope_key,
-    },
-    recall::{RecallOptions, recall_with_few_exchanges},
+    db::{EXCHANGE_TIER, Episode, MnemopiError, MnemopiStore, get_episode_conn, map_episode_row},
+    recall::{Exchanges, RecallFilter, RecallOptions, recall_with_exchanges_filtered},
     tools::{
-        MAX_MEMORY_QUERY_BYTES, MAX_PREVIEW_BYTES, MemoryEntryId, MemoryScope, MemoryScopeFilter,
-        truncate_utf8_bytes,
+        EpisodeId, MAX_PREVIEW_BYTES, MemoryScope, MemoryScopeFilter, MemoryToolScopes,
+        truncate_utf8_bytes, validate_query,
     },
 };
 
@@ -25,25 +23,22 @@ use crate::{
 pub const MEMORY_URI_SCHEME: &str = "memory://";
 
 /// Maximum accepted length in bytes of a `memory://` URI string (`CS-37`).
-pub const MAX_MEMORY_URI_LEN: usize = 2048;
+pub(crate) const MAX_MEMORY_URI_LEN: usize = 2048;
 
 /// Default result count returned by `recent` and `search` URIs when `limit` is omitted.
-pub const DEFAULT_URI_LIMIT: usize = 10;
+pub(crate) const DEFAULT_URI_LIMIT: usize = 10;
 
 /// Hard upper bound on entries returned by any `memory://` URI (`CS-37`).
-pub const MAX_URI_LIMIT: usize = 25;
+pub(crate) const MAX_URI_LIMIT: usize = 25;
 
-/// Hard upper bound on rendered markdown output bytes returned by `resolve_memory_uri` (`CS-37`).
-pub const MAX_URI_OUTPUT_BYTES: usize = 64 * 1024;
-
-/// Maximum distinct scope keys scanned by an unscoped `memory://search` query (`CS-37`).
-const MAX_SCOPES_PER_UNSCOPED_SEARCH: usize = 32;
+/// Hard upper bound on rendered markdown output bytes returned by [`resolve_memory_uri`] (`CS-37`).
+pub(crate) const MAX_URI_OUTPUT_BYTES: usize = 64 * 1024;
 
 /// Parsed, strictly validated internal `memory://` URI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryUri {
     /// `memory://entry/<id>`
-    Entry { id: MemoryEntryId },
+    Entry { id: EpisodeId },
     /// `memory://scope/<project|global>/recent[?limit=N]`
     ScopeRecent { scope: MemoryScope, limit: usize },
     /// `memory://search?q=...[&scope=project|global|both][&limit=N]`
@@ -54,11 +49,71 @@ pub enum MemoryUri {
     },
 }
 
+impl fmt::Display for MemoryUri {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Entry { id } => write!(formatter, "{MEMORY_URI_SCHEME}entry/{id}"),
+            Self::ScopeRecent { scope, limit } => {
+                if *limit == DEFAULT_URI_LIMIT {
+                    write!(formatter, "{MEMORY_URI_SCHEME}scope/{scope}/recent")
+                } else {
+                    write!(
+                        formatter,
+                        "{MEMORY_URI_SCHEME}scope/{scope}/recent?limit={limit}"
+                    )
+                }
+            }
+            Self::Search {
+                query,
+                scope,
+                limit,
+            } => {
+                let encoded = percent_encode_query_value(query);
+                write!(formatter, "{MEMORY_URI_SCHEME}search?q={encoded}")?;
+                if *scope != MemoryScopeFilter::Both {
+                    write!(formatter, "&scope={scope}")?;
+                }
+                if *limit != DEFAULT_URI_LIMIT {
+                    write!(formatter, "&limit={limit}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl FromStr for MemoryUri {
+    type Err = MnemopiError;
+
+    fn from_str(uri: &str) -> Result<Self, Self::Err> {
+        parse_memory_uri(uri)
+    }
+}
+
+impl Serialize for MemoryUri {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for MemoryUri {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::from_str(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Structured entry metadata returned alongside rendered `memory://` markdown.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryUriEntry {
-    pub id: MemoryEntryId,
-    pub uri: String,
+    pub id: EpisodeId,
+    pub uri: MemoryUri,
     pub scope_key: String,
     pub content: String,
     pub tier: String,
@@ -72,7 +127,7 @@ pub struct MemoryUriEntry {
     pub metadata: serde_json::Value,
 }
 
-/// Bounded resource document returned by [`resolve_memory_uri`] and [`resolve_memory_uri_for_scope`].
+/// Bounded resource document returned by [`resolve_memory_uri`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryUriResource {
     pub uri: String,
@@ -151,7 +206,7 @@ pub fn parse_memory_uri(uri: &str) -> Result<MemoryUri, MnemopiError> {
                     "memory://entry/<id> requires a single entry id segment".to_owned(),
                 ));
             }
-            let id = MemoryEntryId::new(raw_id)?;
+            let id = EpisodeId::new(raw_id)?;
             Ok(MemoryUri::Entry { id })
         }
         "scope" => {
@@ -170,7 +225,7 @@ pub fn parse_memory_uri(uri: &str) -> Result<MemoryUri, MnemopiError> {
                     ));
                 }
             };
-            let scope = parse_scope_segment(scope_seg)?;
+            let scope = MemoryScope::from_str(scope_seg)?;
             if action_seg != "recent" {
                 return Err(MnemopiError::InvalidArgument(format!(
                     "unsupported memory://scope view `{action_seg}`; expected `recent`"
@@ -201,27 +256,6 @@ pub fn parse_memory_uri(uri: &str) -> Result<MemoryUri, MnemopiError> {
         }
         other => Err(MnemopiError::InvalidArgument(format!(
             "unsupported memory:// route `{other}`; expected `entry`, `scope`, or `search`"
-        ))),
-    }
-}
-
-fn parse_scope_segment(raw: &str) -> Result<MemoryScope, MnemopiError> {
-    match raw {
-        "project" => Ok(MemoryScope::Project),
-        "global" => Ok(MemoryScope::Global),
-        other => Err(MnemopiError::InvalidArgument(format!(
-            "unsupported memory scope `{other}`; expected `project` or `global`"
-        ))),
-    }
-}
-
-fn parse_scope_filter(raw: &str) -> Result<MemoryScopeFilter, MnemopiError> {
-    match raw {
-        "project" => Ok(MemoryScopeFilter::Project),
-        "global" => Ok(MemoryScopeFilter::Global),
-        "both" => Ok(MemoryScopeFilter::Both),
-        other => Err(MnemopiError::InvalidArgument(format!(
-            "unsupported search scope `{other}`; expected `project`, `global`, or `both`"
         ))),
     }
 }
@@ -291,27 +325,8 @@ fn parse_search_query(raw_query: &str) -> Result<(String, MemoryScopeFilter, usi
                     ));
                 }
                 let decoded = percent_decode_query_value(value)?;
-                let trimmed = decoded.trim();
-                if trimmed.is_empty() {
-                    return Err(MnemopiError::InvalidArgument(
-                        "search parameter `q` must not be empty".to_owned(),
-                    ));
-                }
-                if trimmed.len() > MAX_MEMORY_QUERY_BYTES {
-                    return Err(MnemopiError::InvalidArgument(format!(
-                        "search query length {} exceeds maximum {MAX_MEMORY_QUERY_BYTES} bytes",
-                        trimmed.len()
-                    )));
-                }
-                if trimmed
-                    .chars()
-                    .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'))
-                {
-                    return Err(MnemopiError::InvalidArgument(
-                        "search query must not contain control characters".to_owned(),
-                    ));
-                }
-                query_text = Some(trimmed.to_owned());
+                let validated = validate_query(&decoded)?;
+                query_text = Some(validated);
             }
             "scope" => {
                 if scope.is_some() {
@@ -319,7 +334,7 @@ fn parse_search_query(raw_query: &str) -> Result<(String, MemoryScopeFilter, usi
                         "duplicate `scope` query parameter".to_owned(),
                     ));
                 }
-                scope = Some(parse_scope_filter(value)?);
+                scope = Some(MemoryScopeFilter::from_str(value)?);
             }
             "limit" => {
                 if limit.is_some() {
@@ -345,6 +360,27 @@ fn parse_search_query(raw_query: &str) -> Result<(String, MemoryScopeFilter, usi
         scope.unwrap_or(MemoryScopeFilter::Both),
         limit.unwrap_or(DEFAULT_URI_LIMIT),
     ))
+}
+
+fn upper_hex_char(nibble: u8) -> char {
+    match nibble {
+        0..=9 => char::from(b'0' + nibble),
+        _ => char::from(b'A' + nibble.saturating_sub(10)),
+    }
+}
+
+fn percent_encode_query_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(upper_hex_char(byte >> 4));
+            out.push(upper_hex_char(byte & 0x0F));
+        }
+    }
+    out
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {
@@ -402,60 +438,49 @@ fn percent_decode_query_value(raw: &str) -> Result<String, MnemopiError> {
 fn episode_to_uri_entry(
     episode: Episode,
     score: Option<f64>,
-) -> Result<MemoryUriEntry, MnemopiError> {
-    let id = MemoryEntryId::new(episode.id)?;
+    preview_limit: Option<usize>,
+) -> Result<(MemoryUriEntry, bool), MnemopiError> {
+    let id = EpisodeId::new(episode.id)?;
     let uri = id.memory_uri();
-    Ok(MemoryUriEntry {
-        id,
-        uri,
-        scope_key: episode.scope_key,
-        content: episode.content,
-        tier: episode.tier,
-        importance: episode.importance,
-        created_at_ms: episode.created_at_ms,
-        last_accessed_ms: episode.last_accessed_ms,
-        access_count: episode.access_count,
-        invalidated: episode.invalidated,
-        score,
-        metadata: episode.metadata,
-    })
+    let (content, clipped) = match preview_limit {
+        Some(limit) => truncate_utf8_bytes(&episode.content, limit, "…"),
+        None => (episode.content, false),
+    };
+    Ok((
+        MemoryUriEntry {
+            id,
+            uri,
+            scope_key: episode.scope_key,
+            content,
+            tier: episode.tier,
+            importance: episode.importance,
+            created_at_ms: episode.created_at_ms,
+            last_accessed_ms: episode.last_accessed_ms,
+            access_count: episode.access_count,
+            invalidated: episode.invalidated,
+            score,
+            metadata: episode.metadata,
+        },
+        clipped,
+    ))
 }
 
-/// Resolve an internal `memory://` URI against `store` with strict validation and bounded output.
+/// Resolve an internal `memory://` URI strictly bound to `scopes` (the active project scope, if
+/// any, plus `UserGlobal`).
+///
+/// Entries belonging to any sibling project, profile, or session scope fail closed with
+/// [`MnemopiError::NotFound`] (`CS-34`).
 ///
 /// Supported routes:
 /// - `memory://entry/<id>`
 /// - `memory://scope/<project|global>/recent[?limit=<1..=25>]`
 /// - `memory://search?q=<query>[&scope=<project|global|both>][&limit=<1..=25>]`
-///
-/// For strict single-project isolation inside a multi-project store, use
-/// [`resolve_memory_uri_for_scope`].
 pub fn resolve_memory_uri(
     store: &MnemopiStore,
-    uri: &str,
-) -> Result<MemoryUriResource, MnemopiError> {
-    resolve_memory_uri_inner(store, None, uri)
-}
-
-/// Resolve an internal `memory://` URI strictly bound to `project_scope` (plus `UserGlobal`).
-///
-/// Entries belonging to any sibling project scope are inaccessible and fail closed with
-/// [`MnemopiError::NotFound`].
-pub fn resolve_memory_uri_for_scope(
-    store: &MnemopiStore,
-    project_scope: &ExecutionContextScope,
-    uri: &str,
-) -> Result<MemoryUriResource, MnemopiError> {
-    resolve_memory_uri_inner(store, Some(project_scope), uri)
-}
-
-fn resolve_memory_uri_inner(
-    store: &MnemopiStore,
-    project_scope: Option<&ExecutionContextScope>,
+    scopes: &MemoryToolScopes,
     uri: &str,
 ) -> Result<MemoryUriResource, MnemopiError> {
     let parsed = parse_memory_uri(uri)?;
-    let global_key = scope_key(&ExecutionContextScope::UserGlobal);
 
     match parsed {
         MemoryUri::Entry { id } => {
@@ -463,14 +488,12 @@ fn resolve_memory_uri_inner(
                 let conn = store.lock()?;
                 get_episode_conn(&conn, id.as_str())?
             }
-            .filter(|ep| !ep.forgotten && ep.tier != EXCHANGE_TIER)
-            .filter(|ep| match project_scope {
-                Some(scope) => ep.scope_key == scope_key(scope) || ep.scope_key == global_key,
-                None => true,
+            .filter(|ep| {
+                !ep.forgotten && ep.tier != EXCHANGE_TIER && scopes.is_accessible(&ep.scope_key)
             })
             .ok_or_else(|| MnemopiError::NotFound(format!("memory entry `{id}` not found")))?;
 
-            let entry = episode_to_uri_entry(episode, None)?;
+            let (entry, _) = episode_to_uri_entry(episode, None, None)?;
             let metadata_line = serde_json::to_string(&entry.metadata)?;
             let rendered = format!(
                 "---\nid: {}\nuri: {}\nscope_key: {}\ntier: {}\nimportance: {:.4}\ncreated_at_ms: {}\ninvalidated: {}\nmetadata: {}\n---\n\n{}",
@@ -495,92 +518,54 @@ fn resolve_memory_uri_inner(
             })
         }
         MemoryUri::ScopeRecent { scope, limit } => {
+            let target_key = scope.resolve_scope_key(scopes)?;
             let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
             let episodes: Vec<Episode> = {
                 let conn = store.lock()?;
-                match (scope, project_scope) {
-                    (MemoryScope::Global, _) => {
-                        let mut stmt = conn.prepare(
-                            "SELECT id, scope_key, content, tier, importance, created_at_ms,
-                                    last_accessed_ms, access_count, embedding_blob, binary_vec,
-                                    forgotten, invalidated, placement, content_digest, blob_ref,
-                                    metadata_json
-                             FROM episodic_memory
-                             WHERE scope_key = ?1
-                               AND tier != ?2
-                               AND forgotten = 0 AND invalidated = 0
-                             ORDER BY created_at_ms DESC, id ASC
-                             LIMIT ?3",
-                        )?;
-                        let rows = stmt.query_map(
-                            params![global_key, EXCHANGE_TIER, limit_i64],
-                            map_episode_row,
-                        )?;
-                        rows.collect::<Result<Vec<_>, _>>()?
-                    }
-                    (MemoryScope::Project, Some(ps)) => {
-                        let proj_key = scope_key(ps);
-                        let mut stmt = conn.prepare(
-                            "SELECT id, scope_key, content, tier, importance, created_at_ms,
-                                    last_accessed_ms, access_count, embedding_blob, binary_vec,
-                                    forgotten, invalidated, placement, content_digest, blob_ref,
-                                    metadata_json
-                             FROM episodic_memory
-                             WHERE scope_key = ?1
-                               AND tier != ?2
-                               AND forgotten = 0 AND invalidated = 0
-                             ORDER BY created_at_ms DESC, id ASC
-                             LIMIT ?3",
-                        )?;
-                        let rows = stmt.query_map(
-                            params![proj_key, EXCHANGE_TIER, limit_i64],
-                            map_episode_row,
-                        )?;
-                        rows.collect::<Result<Vec<_>, _>>()?
-                    }
-                    (MemoryScope::Project, None) => {
-                        let mut stmt = conn.prepare(
-                            "SELECT id, scope_key, content, tier, importance, created_at_ms,
-                                    last_accessed_ms, access_count, embedding_blob, binary_vec,
-                                    forgotten, invalidated, placement, content_digest, blob_ref,
-                                    metadata_json
-                             FROM episodic_memory
-                             WHERE (scope_key = 'project' OR scope_key LIKE 'project:%')
-                               AND tier != ?1
-                               AND forgotten = 0 AND invalidated = 0
-                             ORDER BY created_at_ms DESC, id ASC
-                             LIMIT ?2",
-                        )?;
-                        let rows =
-                            stmt.query_map(params![EXCHANGE_TIER, limit_i64], map_episode_row)?;
-                        rows.collect::<Result<Vec<_>, _>>()?
-                    }
-                }
+                let mut stmt = conn.prepare(
+                    "SELECT id, scope_key, content, tier, importance, created_at_ms,
+                            last_accessed_ms, access_count, embedding_blob, binary_vec,
+                            forgotten, invalidated, placement, content_digest, blob_ref,
+                            metadata_json
+                     FROM episodic_memory
+                     WHERE scope_key = ?1
+                       AND tier != ?2
+                       AND forgotten = 0 AND invalidated = 0
+                     ORDER BY created_at_ms DESC, id ASC
+                     LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(
+                    params![target_key, EXCHANGE_TIER, limit_i64],
+                    map_episode_row,
+                )?;
+                rows.collect::<Result<Vec<_>, _>>()?
             };
 
             let mut entries = Vec::with_capacity(episodes.len());
+            let mut any_preview_clipped = false;
             let mut lines = vec![format!(
                 "Recent {} memories ({} shown, limit={limit}):",
                 scope,
                 episodes.len()
             )];
             for episode in episodes {
-                let entry = episode_to_uri_entry(episode, None)?;
-                let (preview, _) = truncate_utf8_bytes(&entry.content, MAX_PREVIEW_BYTES, "…");
+                let (entry, clipped) =
+                    episode_to_uri_entry(episode, None, Some(MAX_PREVIEW_BYTES))?;
+                any_preview_clipped |= clipped;
                 lines.push(format!(
-                    "- {} ({}) salience={:.2} created_at_ms={}\n  {preview}",
-                    entry.id, entry.uri, entry.importance, entry.created_at_ms
+                    "- {} ({}) importance={:.2} created_at_ms={}\n  {}",
+                    entry.id, entry.uri, entry.importance, entry.created_at_ms, entry.content
                 ));
                 entries.push(entry);
             }
-            let (bounded_text, truncated) =
+            let (bounded_text, text_truncated) =
                 truncate_utf8_bytes(&lines.join("\n"), MAX_URI_OUTPUT_BYTES, "\n… [truncated]");
             Ok(MemoryUriResource {
                 uri: uri.to_owned(),
                 content_type: "text/markdown".to_owned(),
                 text: bounded_text,
                 entries,
-                truncated,
+                truncated: text_truncated || any_preview_clipped,
             })
         }
         MemoryUri::Search {
@@ -588,64 +573,31 @@ fn resolve_memory_uri_inner(
             scope,
             limit,
         } => {
+            let targets = scope.resolve_scope_targets(scopes)?;
             let options = RecallOptions {
                 top_k: limit,
                 ..RecallOptions::default()
             };
-            let mut conn = store.lock()?;
-            let scope_keys: Vec<String> = match (scope, project_scope) {
-                (_, Some(ps)) => scope
-                    .resolve_scope_targets(ps)
-                    .into_iter()
-                    .map(|(_, skey)| skey)
-                    .collect(),
-                (MemoryScopeFilter::Global, None) => vec![global_key],
-                (MemoryScopeFilter::Project, None) => {
-                    let cap = i64::try_from(MAX_SCOPES_PER_UNSCOPED_SEARCH).unwrap_or(32);
-                    let mut stmt = conn.prepare(
-                        "SELECT DISTINCT scope_key
-                         FROM episodic_memory
-                         WHERE (scope_key = 'project' OR scope_key LIKE 'project:%')
-                           AND tier != ?1
-                           AND forgotten = 0 AND invalidated = 0
-                         ORDER BY scope_key ASC
-                         LIMIT ?2",
-                    )?;
-                    let rows =
-                        stmt.query_map(params![EXCHANGE_TIER, cap], |row| row.get::<_, String>(0))?;
-                    rows.collect::<Result<Vec<_>, _>>()?
-                }
-                (MemoryScopeFilter::Both, None) => {
-                    let project_cap =
-                        i64::try_from(MAX_SCOPES_PER_UNSCOPED_SEARCH.saturating_sub(1))
-                            .unwrap_or(31);
-                    let mut stmt = conn.prepare(
-                        "SELECT DISTINCT scope_key
-                         FROM episodic_memory
-                         WHERE (scope_key = 'project' OR scope_key LIKE 'project:%')
-                           AND tier != ?1
-                           AND forgotten = 0 AND invalidated = 0
-                         ORDER BY scope_key ASC
-                         LIMIT ?2",
-                    )?;
-                    let mut keys = Vec::with_capacity(MAX_SCOPES_PER_UNSCOPED_SEARCH);
-                    keys.push(global_key);
-                    let rows = stmt.query_map(params![EXCHANGE_TIER, project_cap], |row| {
-                        row.get::<_, String>(0)
-                    })?;
-                    for row in rows {
-                        keys.push(row?);
-                    }
-                    keys
-                }
+            let filter = RecallFilter {
+                require_non_temporal_voice: true,
+                ..RecallFilter::default()
             };
 
             let mut all_hits = Vec::new();
-            for skey in scope_keys {
-                let hits = recall_with_few_exchanges(&mut conn, &skey, &query, &options, 0)?;
-                all_hits.extend(hits);
+            {
+                let mut conn = store.lock()?;
+                for (_, skey) in targets {
+                    let hits = recall_with_exchanges_filtered(
+                        &mut conn,
+                        &skey,
+                        &query,
+                        &options,
+                        Exchanges::None,
+                        &filter,
+                    )?;
+                    all_hits.extend(hits);
+                }
             }
-            drop(conn);
 
             all_hits.sort_by(|lhs, rhs| {
                 rhs.score
@@ -656,27 +608,29 @@ fn resolve_memory_uri_inner(
             all_hits.truncate(limit);
 
             let mut entries = Vec::with_capacity(all_hits.len());
+            let mut any_preview_clipped = false;
             let mut lines = vec![format!(
                 "Search results for `{query}` (scope={scope}, {} matches, limit={limit}):",
                 all_hits.len()
             )];
             for hit in all_hits {
-                let entry = episode_to_uri_entry(hit.episode, Some(hit.score))?;
-                let (preview, _) = truncate_utf8_bytes(&entry.content, MAX_PREVIEW_BYTES, "…");
+                let (entry, clipped) =
+                    episode_to_uri_entry(hit.episode, Some(hit.score), Some(MAX_PREVIEW_BYTES))?;
+                any_preview_clipped |= clipped;
                 lines.push(format!(
-                    "- {} ({}) score={:.4} salience={:.2}\n  {preview}",
-                    entry.id, entry.uri, hit.score, entry.importance
+                    "- {} ({}) score={:.4} importance={:.2}\n  {}",
+                    entry.id, entry.uri, hit.score, entry.importance, entry.content
                 ));
                 entries.push(entry);
             }
-            let (bounded_text, truncated) =
+            let (bounded_text, text_truncated) =
                 truncate_utf8_bytes(&lines.join("\n"), MAX_URI_OUTPUT_BYTES, "\n… [truncated]");
             Ok(MemoryUriResource {
                 uri: uri.to_owned(),
                 content_type: "text/markdown".to_owned(),
                 text: bounded_text,
                 entries,
-                truncated,
+                truncated: text_truncated || any_preview_clipped,
             })
         }
     }

@@ -2,16 +2,18 @@
 //! (with deterministic fact/triple extraction and belief contradiction resolution),
 //! structured reflection synthesis, and memory editing (`Update | Forget | Invalidate`).
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    slice,
-};
+mod edit;
 
-use oms_contracts::{BlobRef, ContentDigest, PromptRegion};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use std::collections::BTreeSet;
+
+use oms_contracts::PromptRegion;
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub(crate) use self::edit::{
+    EpisodeUpdate, forget_episode_tx, invalidate_episode_tx, update_episode_tx,
+};
 use crate::{
     beliefs::{BeliefAuthority, BeliefLedger, BeliefObservation, BeliefRecord},
     db::{
@@ -21,9 +23,21 @@ use crate::{
         insert_triple_conn, normalize_vector, now_unix_ms, region_from_db, region_to_db,
         sanitize_finite_f64, sanitize_memory_placement, u64_to_i64,
     },
-    recall::{RecallHit, RecallOptions, recall_with_few_exchanges},
-    tools::MAX_EXTRACTED_RELATIONS,
+    recall::{Exchanges, RecallFilter, RecallHit, RecallOptions, recall_with_exchanges_filtered},
 };
+
+/// Maximum number of extracted relations persisted per episode (`CS-37`).
+pub(crate) const MAX_EXTRACTED_RELATIONS: usize = 32;
+
+/// Context for recording functional beliefs derived from extracted text relations.
+pub(crate) struct BeliefRecordCtx<'a> {
+    pub(crate) scope_key: &'a str,
+    pub(crate) episode_id: &'a str,
+    pub(crate) content: &'a str,
+    pub(crate) authority: BeliefAuthority,
+    pub(crate) timestamp_ms: u64,
+    pub(crate) skip_claim_key: Option<&'a str>,
+}
 
 /// Input for staging a working-memory item awaiting consolidation.
 #[derive(Debug, Clone)]
@@ -323,68 +337,30 @@ pub fn consolidate(
 
         // Extract deterministic facts, triples, and belief claims.
         let relations = extract_relations_from_text(&episode.content);
-        for rel in relations {
-            insert_fact_conn(
+        for rel in &relations {
+            insert_relation_fact_and_triple_tx(
                 &tx,
                 &episode.scope_key,
                 &episode.id,
-                &rel.subject,
-                &rel.predicate,
-                &rel.object,
-                0.85,
+                rel,
                 episode.created_at_ms,
             )?;
             report.extracted_facts += 1;
-
-            insert_triple_conn(
-                &tx,
-                &episode.scope_key,
-                &episode.id,
-                &rel.subject,
-                &rel.predicate,
-                &rel.object,
-                1.0,
-                episode.created_at_ms,
-            )?;
             report.extracted_triples += 1;
-
-            // Record functional claims (`is`, `uses`, `targets`, `prefers`, `equals`) into belief_ledger
-            // so contradictions during consolidation are automatically detected and resolved!
-            if matches!(
-                rel.predicate.as_str(),
-                "is" | "uses" | "targets" | "prefers" | "equals"
-            ) {
-                let subject_key = canonical_text(&rel.subject);
-                let stance_key = canonical_text(&rel.object);
-                if !episode.scope_key.trim().is_empty()
-                    && !subject_key.is_empty()
-                    && !stance_key.is_empty()
-                {
-                    let claim_key = format!("{subject_key}:{}", rel.predicate);
-                    let digest = hex::encode(Sha256::digest(episode.content.as_bytes()));
-                    let outcome = BeliefLedger::observe_tx(
-                        &tx,
-                        BeliefObservation {
-                            scope_key: episode.scope_key.clone(),
-                            claim_key,
-                            stance: rel.object.clone(),
-                            evidence_digest: digest,
-                            episode_id: episode.id.clone(),
-                            authority: BeliefAuthority::User,
-                            is_correction: rel.is_correction,
-                            created_at_ms: Some(episode.created_at_ms),
-                        },
-                    )?;
-                    report.beliefs_recorded = report.beliefs_recorded.saturating_add(1);
-                    if !outcome.contradicted_belief_ids.is_empty()
-                        || !outcome.superseded_belief_ids.is_empty()
-                    {
-                        report.contradictions_detected =
-                            report.contradictions_detected.saturating_add(1);
-                    }
-                }
-            }
         }
+        let belief_ctx = BeliefRecordCtx {
+            scope_key: &episode.scope_key,
+            episode_id: &episode.id,
+            content: &episode.content,
+            authority: BeliefAuthority::User,
+            timestamp_ms: episode.created_at_ms,
+            skip_claim_key: None,
+        };
+        let (recorded, contradictions) = record_extracted_beliefs_tx(&tx, &belief_ctx, &relations)?;
+        report.beliefs_recorded = report.beliefs_recorded.saturating_add(recorded);
+        report.contradictions_detected = report
+            .contradictions_detected
+            .saturating_add(contradictions);
 
         tx.commit()?;
     }
@@ -392,211 +368,90 @@ pub fn consolidate(
     Ok(report)
 }
 
-/// Synchronize derived `facts` and `triples` for `episode_id` after its content changes.
-///
-/// Deletes stale extracted relations from the overwritten content, preserves any explicit active
-/// belief fact/triple anchored by `metadata["belief_claim_key"]` so `facts`/`triples` stay
-/// aligned with `belief_ledger`, and re-extracts relations from `new_content` (capped at
-/// `max_extracted`). When `index_active` is `false`, old derived rows are purged without
-/// re-indexing.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "transactional relation reindex helper mirrors episode fields and explicit bounds"
-)]
-pub(crate) fn reindex_episode_relations_tx(
+/// Returns `true` for predicates whose extracted `(subject, predicate, object)` relations map to
+/// single-valued functional belief slots in `belief_ledger`.
+pub(crate) fn is_functional_belief_predicate(predicate: &str) -> bool {
+    matches!(predicate, "is" | "uses" | "targets" | "prefers" | "equals")
+}
+
+/// Insert one extracted relation into both `facts` and `triples` inside an active transaction.
+pub(crate) fn insert_relation_fact_and_triple_tx(
     tx: &Transaction<'_>,
     scope_key: &str,
     episode_id: &str,
-    new_content: &str,
-    metadata: &serde_json::Value,
+    rel: &ExtractedRelation,
     timestamp_ms: u64,
-    max_extracted: usize,
-    index_active: bool,
 ) -> Result<(), MnemopiError> {
-    let mut preserved_beliefs: Vec<(String, String, String, f64, f64)> = Vec::new();
-    if index_active {
-        if let Some(raw_claim_key) = metadata
-            .get("belief_claim_key")
-            .and_then(serde_json::Value::as_str)
-        {
-            let claim_key = canonical_text(raw_claim_key);
-            if !claim_key.is_empty() {
-                let active_stances: BTreeSet<String> = {
-                    let mut stmt = tx.prepare(
-                        "SELECT stance
-                         FROM belief_ledger
-                         WHERE scope_key = ?1
-                           AND claim_key = ?2
-                           AND lower(status) = 'active'
-                           AND (
-                               episode_id = ?3
-                               OR (
-                                   supporting_episodes_json != '[]'
-                                   AND json_valid(supporting_episodes_json)
-                                   AND json_type(supporting_episodes_json) = 'array'
-                                   AND EXISTS (
-                                       SELECT 1
-                                       FROM json_each(supporting_episodes_json)
-                                       WHERE value = ?3
-                                   )
-                               )
-                           )",
-                    )?;
-                    let rows = stmt
-                        .query_map(params![scope_key, claim_key, episode_id], |row| {
-                            row.get::<_, String>(0)
-                        })?;
-                    let mut stances = BTreeSet::new();
-                    for row in rows {
-                        stances.insert(canonical_text(&row?));
-                    }
-                    stances
-                };
-
-                if !active_stances.is_empty() {
-                    let existing_facts: Vec<(String, String, String, f64)> = {
-                        let mut stmt = tx.prepare(
-                            "SELECT subject, predicate, object, confidence
-                             FROM facts
-                             WHERE episode_id = ?1
-                             ORDER BY id ASC",
-                        )?;
-                        let rows = stmt.query_map(params![episode_id], |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, f64>(3)?,
-                            ))
-                        })?;
-                        rows.collect::<Result<Vec<_>, _>>()?
-                    };
-
-                    let triple_weights: BTreeMap<(String, String, String), f64> = {
-                        let mut stmt = tx.prepare(
-                            "SELECT subject, predicate, object, weight
-                             FROM triples
-                             WHERE episode_id = ?1
-                             ORDER BY id ASC",
-                        )?;
-                        let rows = stmt.query_map(params![episode_id], |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, f64>(3)?,
-                            ))
-                        })?;
-                        let mut weights = BTreeMap::new();
-                        for row in rows {
-                            let (subj, pred, obj, weight) = row?;
-                            weights
-                                .entry((
-                                    canonical_text(&subj),
-                                    canonical_text(&pred),
-                                    canonical_text(&obj),
-                                ))
-                                .or_insert(weight);
-                        }
-                        weights
-                    };
-
-                    let mut seen_keys = BTreeSet::new();
-                    for (subj, pred, obj, confidence) in existing_facts {
-                        let subj_key = canonical_text(&subj);
-                        let pred_key = canonical_text(&pred);
-                        let obj_key = canonical_text(&obj);
-                        let fact_claim = format!("{subj_key}:{pred_key}");
-                        if fact_claim == claim_key && active_stances.contains(&obj_key) {
-                            let key = (subj_key, pred_key, obj_key);
-                            if seen_keys.insert(key.clone()) {
-                                let weight = triple_weights.get(&key).copied().unwrap_or(1.0);
-                                preserved_beliefs.push((subj, pred, obj, confidence, weight));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    tx.execute(
-        "DELETE FROM facts WHERE episode_id = ?1",
-        params![episode_id],
+    insert_fact_conn(
+        tx,
+        scope_key,
+        episode_id,
+        &rel.subject,
+        &rel.predicate,
+        &rel.object,
+        0.85,
+        timestamp_ms,
     )?;
-    tx.execute(
-        "DELETE FROM triples WHERE episode_id = ?1",
-        params![episode_id],
+    insert_triple_conn(
+        tx,
+        scope_key,
+        episode_id,
+        &rel.subject,
+        &rel.predicate,
+        &rel.object,
+        1.0,
+        timestamp_ms,
     )?;
+    Ok(())
+}
 
-    if !index_active {
-        return Ok(());
-    }
-
-    let mut inserted_keys = BTreeSet::new();
-    for (subj, pred, obj, confidence, weight) in preserved_beliefs {
-        inserted_keys.insert((
-            canonical_text(&subj),
-            canonical_text(&pred),
-            canonical_text(&obj),
-        ));
-        insert_fact_conn(
-            tx,
-            scope_key,
-            episode_id,
-            &subj,
-            &pred,
-            &obj,
-            confidence,
-            timestamp_ms,
-        )?;
-        insert_triple_conn(
-            tx,
-            scope_key,
-            episode_id,
-            &subj,
-            &pred,
-            &obj,
-            weight,
-            timestamp_ms,
-        )?;
-    }
-
-    for rel in extract_relations_from_text(new_content)
-        .into_iter()
-        .take(max_extracted)
-    {
-        let key = (
-            canonical_text(&rel.subject),
-            canonical_text(&rel.predicate),
-            canonical_text(&rel.object),
-        );
-        if !inserted_keys.insert(key) {
+/// Record functional belief claims extracted from `relations` into `belief_ledger`.
+/// Returns `(beliefs_recorded, contradictions_or_supersessions)`.
+pub(crate) fn record_extracted_beliefs_tx(
+    tx: &Transaction<'_>,
+    ctx: &BeliefRecordCtx<'_>,
+    relations: &[ExtractedRelation],
+) -> Result<(usize, usize), MnemopiError> {
+    let mut recorded = 0_usize;
+    let mut contradictions = 0_usize;
+    let evidence_digest = if ctx.authority == BeliefAuthority::Inferred {
+        String::new()
+    } else {
+        hex::encode(Sha256::digest(ctx.content.as_bytes()))
+    };
+    for rel in relations {
+        if !is_functional_belief_predicate(&rel.predicate) {
             continue;
         }
-        insert_fact_conn(
+        let subject_key = canonical_text(&rel.subject);
+        let stance_key = canonical_text(&rel.object);
+        if ctx.scope_key.trim().is_empty() || subject_key.is_empty() || stance_key.is_empty() {
+            continue;
+        }
+        let claim_key = format!("{subject_key}:{}", rel.predicate);
+        if ctx.skip_claim_key == Some(claim_key.as_str()) {
+            continue;
+        }
+        let outcome = BeliefLedger::observe_tx(
             tx,
-            scope_key,
-            episode_id,
-            &rel.subject,
-            &rel.predicate,
-            &rel.object,
-            0.85,
-            timestamp_ms,
+            BeliefObservation {
+                scope_key: ctx.scope_key.to_owned(),
+                claim_key,
+                stance: rel.object.clone(),
+                evidence_digest: evidence_digest.clone(),
+                episode_id: ctx.episode_id.to_owned(),
+                authority: ctx.authority,
+                is_correction: rel.is_correction,
+                created_at_ms: Some(ctx.timestamp_ms),
+            },
         )?;
-        insert_triple_conn(
-            tx,
-            scope_key,
-            episode_id,
-            &rel.subject,
-            &rel.predicate,
-            &rel.object,
-            1.0,
-            timestamp_ms,
-        )?;
+        recorded = recorded.saturating_add(1);
+        if !outcome.contradicted_belief_ids.is_empty() || !outcome.superseded_belief_ids.is_empty()
+        {
+            contradictions = contradictions.saturating_add(1);
+        }
     }
-
-    Ok(())
+    Ok((recorded, contradictions))
 }
 
 /// Apply an explicit memory edit mutation (`Update`, `Forget`, or `Invalidate`).
@@ -610,81 +465,20 @@ pub fn edit_memory(
             new_content,
             new_embedding,
         } => {
-            if new_content.trim().is_empty() {
-                return Err(MnemopiError::InvalidArgument(
-                    "updated episode content must not be empty".to_owned(),
-                ));
-            }
-            let emb = match new_embedding {
-                Some(vector) => normalize_vector(&vector)
-                    .unwrap_or_else(|| hash_ngram_embed(&new_content, DEFAULT_EMBEDDING_DIM)),
-                None => hash_ngram_embed(&new_content, DEFAULT_EMBEDDING_DIM),
-            };
-            let emb_blob = encode_f32_blob(&emb);
-            let bin_vec = encode_binary_sign_vector(&emb);
-            let new_digest = ContentDigest::sha256_of(new_content.as_bytes());
-            let new_blob_ref = BlobRef::new(format!("blob:sha256:{}", new_digest.as_hex()))?;
             let now_ms = now_unix_ms();
-            let now_i64 = u64_to_i64(now_ms, "last_accessed_ms")?;
-
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let existing = get_episode_conn(&tx, &episode_id)?.ok_or_else(|| {
                 MnemopiError::NotFound(format!("episode `{episode_id}` not found"))
             })?;
-            tx.execute(
-                "INSERT OR IGNORE INTO contribution_blobs (scope_key, blob_ref, sha256_hex, bytes)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    existing.scope_key,
-                    new_blob_ref.as_str(),
-                    new_digest.as_hex(),
-                    new_content.as_bytes(),
-                ],
-            )?;
-            tx.execute(
-                "UPDATE episodic_memory
-                 SET content = ?1, embedding_blob = ?2, binary_vec = ?3,
-                     content_digest = ?4, blob_ref = ?5, last_accessed_ms = ?6
-                 WHERE id = ?7",
-                params![
-                    new_content,
-                    emb_blob,
-                    bin_vec,
-                    new_digest.as_hex(),
-                    new_blob_ref.as_str(),
-                    now_i64,
-                    episode_id,
-                ],
-            )?;
-            // No deletion would find the old text later, because nothing refers to it any more.
-            tx.execute(
-                "DELETE FROM contribution_blobs
-                 WHERE scope_key = ?1 AND blob_ref = ?2
-                   AND blob_ref NOT IN (SELECT blob_ref FROM episodic_memory WHERE scope_key = ?1)",
-                params![existing.scope_key, existing.blob_ref.as_str()],
-            )?;
-            tx.execute(
-                "DELETE FROM fts_episodes WHERE episode_id = ?1",
-                params![episode_id],
-            )?;
-            if !existing.forgotten && !existing.invalidated {
-                tx.execute(
-                    "INSERT INTO fts_episodes (episode_id, content) VALUES (?1, ?2)",
-                    params![episode_id, new_content],
-                )?;
-            }
-            if new_content != existing.content {
-                reindex_episode_relations_tx(
-                    &tx,
-                    &existing.scope_key,
-                    &episode_id,
-                    &new_content,
-                    &existing.metadata,
-                    now_ms,
-                    MAX_EXTRACTED_RELATIONS,
-                    !existing.forgotten && !existing.invalidated,
-                )?;
-            }
+            let update = EpisodeUpdate {
+                new_content: &new_content,
+                new_importance: existing.importance,
+                new_embedding: new_embedding.as_deref(),
+                new_metadata: &existing.metadata,
+                recalled_text: None,
+                now_ms,
+            };
+            update_episode_tx(&tx, &existing, &update)?;
             tx.commit()?;
 
             let updated = get_episode_conn(conn, &episode_id)?;
@@ -696,29 +490,10 @@ pub fn edit_memory(
         }
         MemoryEditOp::Forget { episode_id } => {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let scope_key: String = tx
-                .query_row(
-                    "UPDATE episodic_memory SET forgotten = 1 WHERE id = ?1 RETURNING scope_key",
-                    params![episode_id],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .ok_or_else(|| {
-                    MnemopiError::NotFound(format!("episode `{episode_id}` not found"))
-                })?;
-            tx.execute(
-                "DELETE FROM fts_episodes WHERE episode_id = ?1",
-                params![episode_id],
-            )?;
-            tx.execute(
-                "DELETE FROM facts WHERE episode_id = ?1",
-                params![episode_id],
-            )?;
-            tx.execute(
-                "DELETE FROM triples WHERE episode_id = ?1",
-                params![episode_id],
-            )?;
-            BeliefLedger::remove_episodes_tx(&tx, Some(&scope_key), slice::from_ref(&episode_id))?;
+            let existing = get_episode_conn(&tx, &episode_id)?.ok_or_else(|| {
+                MnemopiError::NotFound(format!("episode `{episode_id}` not found"))
+            })?;
+            forget_episode_tx(&tx, &existing, &existing.metadata)?;
             tx.commit()?;
 
             let updated = get_episode_conn(conn, &episode_id)?;
@@ -733,7 +508,7 @@ pub fn edit_memory(
             let existing = get_episode_conn(&tx, &episode_id)?.ok_or_else(|| {
                 MnemopiError::NotFound(format!("episode `{episode_id}` not found"))
             })?;
-            let mut meta = match existing.metadata {
+            let mut meta = match existing.metadata.clone() {
                 serde_json::Value::Object(map) => map,
                 _ => serde_json::Map::new(),
             };
@@ -741,25 +516,8 @@ pub fn edit_memory(
                 "invalidation_reason".to_owned(),
                 serde_json::Value::String(reason),
             );
-            let meta_json = serde_json::to_string(&serde_json::Value::Object(meta))?;
-
-            tx.execute(
-                "UPDATE episodic_memory SET invalidated = 1, metadata_json = ?1 WHERE id = ?2",
-                params![meta_json, episode_id],
-            )?;
-            tx.execute(
-                "DELETE FROM fts_episodes WHERE episode_id = ?1",
-                params![episode_id],
-            )?;
-            tx.execute(
-                "DELETE FROM facts WHERE episode_id = ?1",
-                params![episode_id],
-            )?;
-            tx.execute(
-                "DELETE FROM triples WHERE episode_id = ?1",
-                params![episode_id],
-            )?;
-            BeliefLedger::invalidate_episode_tx(&tx, &existing.scope_key, &episode_id)?;
+            let new_metadata = serde_json::Value::Object(meta);
+            invalidate_episode_tx(&tx, &existing, &new_metadata)?;
             tx.commit()?;
 
             let updated = get_episode_conn(conn, &episode_id)?;
@@ -779,20 +537,28 @@ pub fn reflect(
     query: &str,
     options: &RecallOptions,
 ) -> Result<ReflectionSummary, MnemopiError> {
-    reflect_with_max_exchanges(conn, scope_key, query, options, usize::MAX)
+    reflect_with_exchanges(
+        conn,
+        scope_key,
+        query,
+        options,
+        Exchanges::All,
+        &RecallFilter::default(),
+    )
 }
 
-/// Synthesize a structured reflection while capping retained exchange rows at `max_exchanges`
-/// (`0` excludes `tier = 'exchange'` rows from both recalled episodes and triples).
-pub(crate) fn reflect_with_max_exchanges(
+/// Synthesize a structured reflection parameterized by exchange allowance and [`RecallFilter`].
+pub(crate) fn reflect_with_exchanges(
     conn: &mut Connection,
     scope_key: &str,
     query: &str,
     options: &RecallOptions,
-    max_exchanges: usize,
+    exchanges: Exchanges,
+    filter: &RecallFilter,
 ) -> Result<ReflectionSummary, MnemopiError> {
-    let include_exchanges = max_exchanges > 0;
-    let episodes = recall_with_few_exchanges(conn, scope_key, query, options, max_exchanges)?;
+    let include_exchanges = exchanges.include_exchanges();
+    let episodes =
+        recall_with_exchanges_filtered(conn, scope_key, query, options, exchanges, filter)?;
     let active_beliefs = BeliefLedger::list_active_beliefs(conn, scope_key)?;
 
     let ep_ids: BTreeSet<&str> = episodes.iter().map(|hit| hit.episode.id.as_str()).collect();
