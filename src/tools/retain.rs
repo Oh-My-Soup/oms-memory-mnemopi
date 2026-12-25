@@ -25,16 +25,9 @@ use super::{
     validate_text_field, workspace_root_handle,
 };
 use crate::{
-    beliefs::{BeliefAuthority, BeliefLedger, BeliefObservation, BeliefObserveOutcome},
-    consolidate::{
-        BeliefRecordCtx, MAX_EXTRACTED_RELATIONS, extract_relations_from_text,
-        insert_relation_fact_and_triple_tx, is_functional_belief_predicate,
-        record_extracted_beliefs_tx,
-    },
-    db::{
-        MnemopiError, MnemopiStore, NewEpisodeInput, canonical_text, insert_episode_tx,
-        insert_fact_conn, insert_triple_conn,
-    },
+    beliefs::BeliefAuthority,
+    consolidate::{ExplicitBeliefSpec, index_episode_relations_and_belief_tx},
+    db::{MnemopiError, MnemopiStore, NewEpisodeInput, canonical_text, insert_episode_tx},
 };
 
 /// Canonical tool identifier advertised by [`MemoryRetainTool`].
@@ -99,6 +92,7 @@ pub(super) fn belief_input_schema_json() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
         "additionalProperties": false,
+        "description": "Optional structured belief claim recorded atomically in the belief ledger.",
         "properties": {
             "subject": {
                 "type": "string",
@@ -108,7 +102,8 @@ pub(super) fn belief_input_schema_json() -> serde_json::Value {
             "predicate": {
                 "type": "string",
                 "minLength": 1,
-                "maxLength": MAX_BELIEF_PREDICATE_BYTES
+                "maxLength": MAX_BELIEF_PREDICATE_BYTES,
+                "description": "Predicate label (must not contain `:`)."
             },
             "value": {
                 "type": "string",
@@ -133,48 +128,22 @@ pub(super) fn redact_belief_input(belief: &BeliefInput, redactor: &MemoryRedacto
     }
 }
 
-pub(super) fn record_explicit_belief_tx(
-    tx: &rusqlite::Transaction<'_>,
-    scope_key: &str,
-    episode_id: &str,
-    created_at_ms: u64,
-    belief: &ValidatedBeliefInput,
-    authority: BeliefAuthority,
-    evidence_digest: String,
-) -> Result<BeliefObserveOutcome, MnemopiError> {
-    insert_fact_conn(
-        tx,
-        scope_key,
-        episode_id,
-        &belief.subject,
-        &belief.predicate,
-        &belief.value,
-        0.9,
-        created_at_ms,
-    )?;
-    insert_triple_conn(
-        tx,
-        scope_key,
-        episode_id,
-        &belief.subject,
-        &belief.predicate,
-        &belief.value,
-        1.0,
-        created_at_ms,
-    )?;
-    BeliefLedger::observe_tx(
-        tx,
-        BeliefObservation {
-            scope_key: scope_key.to_owned(),
-            claim_key: belief.claim_key.clone(),
-            stance: belief.value.clone(),
-            evidence_digest,
-            episode_id: episode_id.to_owned(),
+impl ValidatedBeliefInput {
+    pub(super) fn as_spec<'a>(
+        &'a self,
+        authority: BeliefAuthority,
+        evidence_digest: &'a str,
+    ) -> ExplicitBeliefSpec<'a> {
+        ExplicitBeliefSpec {
+            subject: &self.subject,
+            predicate: &self.predicate,
+            claim_key: &self.claim_key,
+            value: &self.value,
+            is_correction: self.is_correction,
             authority,
-            is_correction: belief.is_correction,
-            created_at_ms: Some(created_at_ms),
-        },
-    )
+            evidence_digest,
+        }
+    }
 }
 
 struct ValidatedRetainInput {
@@ -409,33 +378,7 @@ impl Tool for MemoryRetainTool {
                         "maxLength": MAX_EVIDENCE_PATH_BYTES,
                         "description": "Optional workspace-relative UTF-8 text file (<= 1 MiB, read via host capability broker, project scope only) supporting this memory or belief."
                     },
-                    "belief": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "description": "Optional structured belief claim recorded atomically in the belief ledger.",
-                        "properties": {
-                            "subject": {
-                                "type": "string",
-                                "minLength": 1,
-                                "maxLength": MAX_BELIEF_SUBJECT_BYTES
-                            },
-                            "predicate": {
-                                "type": "string",
-                                "minLength": 1,
-                                "maxLength": MAX_BELIEF_PREDICATE_BYTES,
-                                "description": "Predicate label (must not contain `:`)."
-                            },
-                            "value": {
-                                "type": "string",
-                                "minLength": 1,
-                                "maxLength": MAX_BELIEF_VALUE_BYTES
-                            },
-                            "is_correction": {
-                                "type": "boolean"
-                            }
-                        },
-                        "required": ["subject", "predicate", "value"]
-                    }
+                    "belief": belief_input_schema_json()
                 },
                 "required": ["content"]
             }),
@@ -594,67 +537,25 @@ impl Tool for MemoryRetainTool {
             let episode =
                 insert_episode_tx(&tx, ep_input, Some(&recalled_text)).map_err(SdkError::from)?;
 
-            let belief_outcome = if let Some(belief) = &validated.belief {
-                let (authority, evidence_digest) = match &evidence {
-                    Some(ev) => (BeliefAuthority::Tool, ev.digest.as_hex().to_owned()),
-                    None => (BeliefAuthority::Inferred, String::new()),
-                };
-                let outcome = record_explicit_belief_tx(
-                    &tx,
-                    &episode.scope_key,
-                    &episode.id,
-                    episode.created_at_ms,
-                    belief,
-                    authority,
-                    evidence_digest,
-                )
-                .map_err(SdkError::from)?;
-                Some(outcome)
-            } else {
-                None
+            let (explicit_authority, explicit_digest) = match &evidence {
+                Some(ev) => (BeliefAuthority::Tool, ev.digest.as_hex()),
+                None => (BeliefAuthority::Inferred, ""),
             };
+            let explicit_belief = validated
+                .belief
+                .as_ref()
+                .map(|belief| belief.as_spec(explicit_authority, explicit_digest));
 
-            // Extract deterministic structured relations and derived inferred functional beliefs
-            // from prose so graph/fact voices, contradiction detection, and `memory_reflect` stay
-            // consistent between `memory_retain` and `memory_edit`.
-            let extracted: Vec<_> = extract_relations_from_text(&episode.content)
-                .into_iter()
-                .take(MAX_EXTRACTED_RELATIONS)
-                .collect();
-            let mut derived_for_beliefs = Vec::with_capacity(extracted.len());
-            for rel in &extracted {
-                let matches_explicit_slot = validated.belief.as_ref().is_some_and(|belief| {
-                    let claim_key = format!("{}:{}", canonical_text(&rel.subject), rel.predicate);
-                    is_functional_belief_predicate(&rel.predicate) && claim_key == belief.claim_key
-                });
-                let matches_explicit_triple = validated.belief.as_ref().is_some_and(|belief| {
-                    canonical_text(&belief.subject) == canonical_text(&rel.subject)
-                        && canonical_text(&belief.predicate) == canonical_text(&rel.predicate)
-                        && canonical_text(&belief.value) == canonical_text(&rel.object)
-                });
-                if !matches_explicit_triple && !matches_explicit_slot {
-                    insert_relation_fact_and_triple_tx(
-                        &tx,
-                        &episode.scope_key,
-                        &episode.id,
-                        rel,
-                        episode.created_at_ms,
-                    )
-                    .map_err(SdkError::from)?;
-                }
-                if !matches_explicit_slot {
-                    derived_for_beliefs.push(rel.clone());
-                }
-            }
-            let belief_ctx = BeliefRecordCtx {
-                scope_key: &episode.scope_key,
-                episode_id: &episode.id,
-                content: &episode.content,
-                authority: BeliefAuthority::Inferred,
-                timestamp_ms: episode.created_at_ms,
-            };
-            let _ = record_extracted_beliefs_tx(&tx, &belief_ctx, &derived_for_beliefs)
-                .map_err(SdkError::from)?;
+            let belief_outcome = index_episode_relations_and_belief_tx(
+                &tx,
+                &episode.scope_key,
+                &episode.id,
+                &episode.content,
+                BeliefAuthority::Inferred,
+                explicit_belief.as_ref(),
+                episode.created_at_ms,
+            )
+            .map_err(SdkError::from)?;
 
             if cancel.is_cancelled() {
                 return Err(SdkError::Cancelled(

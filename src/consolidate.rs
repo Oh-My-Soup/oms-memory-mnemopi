@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub(crate) use self::edit::{
-    EpisodeContentUpdate, EpisodeUpdate, forget_episode_tx, invalidate_episode_tx,
-    strip_stale_content_metadata, update_episode_tx,
+    EpisodeContentUpdate, EpisodeUpdate, ExplicitBeliefSpec, forget_episode_tx,
+    index_episode_relations_and_belief_tx, invalidate_episode_tx,
+    replace_episode_explicit_belief_tx, strip_stale_content_metadata, update_episode_tx,
 };
 use crate::{
     beliefs::{BeliefAuthority, BeliefLedger, BeliefObservation, BeliefRecord},
@@ -547,7 +548,7 @@ pub fn edit_memory(
                     new_embedding: new_embedding.as_deref(),
                     recalled_text: None,
                     belief_authority: BeliefAuthority::User,
-                    explicit_belief_claim_key: None,
+                    explicit_belief: None,
                 })
             } else {
                 None

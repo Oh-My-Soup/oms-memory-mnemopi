@@ -1,6 +1,7 @@
 //! Transactional episode edit helpers (`update_episode_tx`, `forget_episode_tx`,
-//! `invalidate_episode_tx`) and derived relation/belief reindexing shared by
-//! [`super::edit_memory`] and [`crate::tools::MemoryEditTool`] (`CS-85`).
+//! `invalidate_episode_tx`, `replace_episode_explicit_belief_tx`) and unified relation/belief
+//! indexing (`index_episode_relations_and_belief_tx`) shared by [`super::edit_memory`],
+//! [`crate::tools::MemoryRetainTool`], and [`crate::tools::MemoryEditTool`] (`CS-85`).
 
 use std::{collections::BTreeSet, slice};
 
@@ -13,13 +14,24 @@ use super::{
     record_extracted_beliefs_tx,
 };
 use crate::{
-    beliefs::{BeliefAuthority, BeliefLedger},
+    beliefs::{BeliefAuthority, BeliefLedger, BeliefObservation, BeliefObserveOutcome},
     db::{
         DEFAULT_EMBEDDING_DIM, EmbeddingFingerprint, Episode, MnemopiError, canonical_text,
-        encode_binary_sign_vector, encode_f32_blob, hash_ngram_embed, normalize_vector,
-        sanitize_finite_f64, u64_to_i64,
+        encode_binary_sign_vector, encode_f32_blob, hash_ngram_embed, insert_fact_conn,
+        insert_triple_conn, normalize_vector, sanitize_finite_f64, u64_to_i64,
     },
 };
+
+/// Explicit structured belief recorded alongside an episode's prose relations.
+pub(crate) struct ExplicitBeliefSpec<'a> {
+    pub(crate) subject: &'a str,
+    pub(crate) predicate: &'a str,
+    pub(crate) claim_key: &'a str,
+    pub(crate) value: &'a str,
+    pub(crate) is_correction: bool,
+    pub(crate) authority: BeliefAuthority,
+    pub(crate) evidence_digest: &'a str,
+}
 
 /// Content, embedding, prompt blob, and belief-authority payload applied only when an update
 /// changes an episode's text or embedding (`CS-83`).
@@ -28,16 +40,13 @@ pub(crate) struct EpisodeContentUpdate<'a> {
     pub(crate) new_embedding: Option<&'a [f32]>,
     pub(crate) recalled_text: Option<&'a str>,
     pub(crate) belief_authority: BeliefAuthority,
-    /// When the caller is attaching an explicit replacement belief in the same transaction,
-    /// extracted relations targeting this same claim slot are skipped so the explicit belief
-    /// remains the single assertion for that slot.
-    pub(crate) explicit_belief_claim_key: Option<&'a str>,
+    pub(crate) explicit_belief: Option<ExplicitBeliefSpec<'a>>,
 }
 
 /// Parameters for [`update_episode_tx`].
 pub(crate) struct EpisodeUpdate<'a> {
     /// `None` preserves the existing content, embedding, contribution blob, FTS5 row, and
-    /// derived facts/triples/beliefs (for importance-only updates).
+    /// derived facts/triples/beliefs (for importance-only or belief-only updates).
     pub(crate) content: Option<EpisodeContentUpdate<'a>>,
     pub(crate) new_importance: f64,
     pub(crate) new_metadata: &'a serde_json::Value,
@@ -73,41 +82,93 @@ pub(crate) fn purge_episode_derived_indexes_tx(
     Ok(())
 }
 
-/// Synchronize derived `facts`, `triples`, and `belief_ledger` rows for `episode_id` after its
-/// content changes.
-///
-/// Detaches `episode_id` from every belief linked to the overwritten content, purges stale facts
-/// and triples, re-extracts relations from `new_content` (capped at [`MAX_EXTRACTED_RELATIONS`]),
-/// and records derived functional beliefs under `authority`.
-fn reindex_episode_relations_tx(
+fn record_explicit_belief_rows_tx(
     tx: &Transaction<'_>,
     scope_key: &str,
     episode_id: &str,
-    content_update: &EpisodeContentUpdate<'_>,
     timestamp_ms: u64,
-) -> Result<(), MnemopiError> {
-    BeliefLedger::remove_episodes_tx(tx, Some(scope_key), slice::from_ref(&episode_id.to_owned()))?;
-    tx.execute(
-        "DELETE FROM facts WHERE episode_id = ?1",
-        params![episode_id],
+    belief: &ExplicitBeliefSpec<'_>,
+) -> Result<BeliefObserveOutcome, MnemopiError> {
+    insert_fact_conn(
+        tx,
+        scope_key,
+        episode_id,
+        belief.subject,
+        belief.predicate,
+        belief.value,
+        0.9,
+        timestamp_ms,
     )?;
-    tx.execute(
-        "DELETE FROM triples WHERE episode_id = ?1",
-        params![episode_id],
+    insert_triple_conn(
+        tx,
+        scope_key,
+        episode_id,
+        belief.subject,
+        belief.predicate,
+        belief.value,
+        1.0,
+        timestamp_ms,
     )?;
+    BeliefLedger::observe_tx(
+        tx,
+        BeliefObservation {
+            scope_key: scope_key.to_owned(),
+            claim_key: belief.claim_key.to_owned(),
+            stance: belief.value.to_owned(),
+            evidence_digest: belief.evidence_digest.to_owned(),
+            episode_id: episode_id.to_owned(),
+            authority: belief.authority,
+            is_correction: belief.is_correction,
+            created_at_ms: Some(timestamp_ms),
+        },
+    )
+}
 
-    let extracted: Vec<ExtractedRelation> = extract_relations_from_text(content_update.new_content)
+/// Index prose relations, derived functional beliefs, and an optional explicit structured belief
+/// for `(scope_key, episode_id)` inside an open transaction (`CS-85`).
+///
+/// Used identically by both `memory_retain` and content-changing `memory_edit` / `edit_memory`
+/// updates so explicit beliefs and prose relations never produce duplicate facts, triples, or
+/// competing belief assertions for the same slot.
+pub(crate) fn index_episode_relations_and_belief_tx(
+    tx: &Transaction<'_>,
+    scope_key: &str,
+    episode_id: &str,
+    content: &str,
+    derived_authority: BeliefAuthority,
+    explicit_belief: Option<&ExplicitBeliefSpec<'_>>,
+    timestamp_ms: u64,
+) -> Result<Option<BeliefObserveOutcome>, MnemopiError> {
+    let mut inserted_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let belief_outcome = if let Some(belief) = explicit_belief {
+        inserted_keys.insert((
+            canonical_text(belief.subject),
+            canonical_text(belief.predicate),
+            canonical_text(belief.value),
+        ));
+        Some(record_explicit_belief_rows_tx(
+            tx,
+            scope_key,
+            episode_id,
+            timestamp_ms,
+            belief,
+        )?)
+    } else {
+        None
+    };
+
+    let extracted: Vec<ExtractedRelation> = extract_relations_from_text(content)
         .into_iter()
         .take(MAX_EXTRACTED_RELATIONS)
         .collect();
 
-    let mut inserted_keys = BTreeSet::new();
     let mut derived_for_beliefs = Vec::with_capacity(extracted.len());
     for rel in &extracted {
-        let claim_key = format!("{}:{}", canonical_text(&rel.subject), rel.predicate);
-        let skip_for_explicit = is_functional_belief_predicate(&rel.predicate)
-            && content_update.explicit_belief_claim_key == Some(claim_key.as_str());
-        if skip_for_explicit {
+        let rel_claim_key = format!("{}:{}", canonical_text(&rel.subject), rel.predicate);
+        let matches_explicit_slot = explicit_belief.is_some_and(|belief| {
+            is_functional_belief_predicate(&rel.predicate) && rel_claim_key == belief.claim_key
+        });
+        if matches_explicit_slot {
             continue;
         }
         let key = (
@@ -124,13 +185,116 @@ fn reindex_episode_relations_tx(
     let belief_ctx = BeliefRecordCtx {
         scope_key,
         episode_id,
-        content: content_update.new_content,
-        authority: content_update.belief_authority,
+        content,
+        authority: derived_authority,
         timestamp_ms,
     };
     let _ = record_extracted_beliefs_tx(tx, &belief_ctx, &derived_for_beliefs)?;
 
+    Ok(belief_outcome)
+}
+
+fn delete_episode_facts_and_triples_for_claim_tx(
+    tx: &Transaction<'_>,
+    episode_id: &str,
+    claim_key: &str,
+) -> Result<(), MnemopiError> {
+    let fact_ids: Vec<i64> = {
+        let mut stmt =
+            tx.prepare("SELECT id, subject, predicate FROM facts WHERE episode_id = ?1")?;
+        let rows = stmt.query_map(params![episode_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut matches = Vec::new();
+        for row in rows {
+            let (id, subj, pred) = row?;
+            if format!("{}:{}", canonical_text(&subj), canonical_text(&pred)) == claim_key {
+                matches.push(id);
+            }
+        }
+        matches
+    };
+    for id in fact_ids {
+        tx.execute("DELETE FROM facts WHERE id = ?1", params![id])?;
+    }
+
+    let triple_ids: Vec<i64> = {
+        let mut stmt =
+            tx.prepare("SELECT id, subject, predicate FROM triples WHERE episode_id = ?1")?;
+        let rows = stmt.query_map(params![episode_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut matches = Vec::new();
+        for row in rows {
+            let (id, subj, pred) = row?;
+            if format!("{}:{}", canonical_text(&subj), canonical_text(&pred)) == claim_key {
+                matches.push(id);
+            }
+        }
+        matches
+    };
+    for id in triple_ids {
+        tx.execute("DELETE FROM triples WHERE id = ?1", params![id])?;
+    }
     Ok(())
+}
+
+/// Replace or attach an explicit structured belief on an episode whose content did NOT change.
+///
+/// Removes only the previous explicit belief named by `previous_claim_key` (together with its
+/// fact and triple) while leaving all prose-derived beliefs, facts, and triples untouched.
+pub(crate) fn replace_episode_explicit_belief_tx(
+    tx: &Transaction<'_>,
+    existing: &Episode,
+    previous_claim_key: Option<&str>,
+    new_belief: &ExplicitBeliefSpec<'_>,
+    timestamp_ms: u64,
+) -> Result<BeliefObserveOutcome, MnemopiError> {
+    let new_claim_key = canonical_text(new_belief.claim_key);
+    let new_stance = canonical_text(new_belief.value);
+    if let Some(old_claim_key) = previous_claim_key
+        .map(canonical_text)
+        .filter(|key| !key.is_empty() && key != &new_claim_key)
+    {
+        BeliefLedger::remove_episode_claim_tx(
+            tx,
+            &existing.scope_key,
+            &existing.id,
+            &old_claim_key,
+        )?;
+        delete_episode_facts_and_triples_for_claim_tx(tx, &existing.id, &old_claim_key)?;
+    }
+
+    // Detach any prior belief on `new_claim_key` owned by this episode with a different stance so
+    // the episode never contradicts itself, while keeping matching-stance rows intact so
+    // `observe_tx` preserves stronger authority and evidence digest.
+    BeliefLedger::remove_episode_claim_except_stance_tx(
+        tx,
+        &existing.scope_key,
+        &existing.id,
+        &new_claim_key,
+        &new_stance,
+    )?;
+
+    // Avoid duplicating an identical triple/fact if the new explicit belief targets the same
+    // `(subject, predicate)` slot already present on this episode.
+    delete_episode_facts_and_triples_for_claim_tx(tx, &existing.id, &new_claim_key)?;
+
+    record_explicit_belief_rows_tx(
+        tx,
+        &existing.scope_key,
+        &existing.id,
+        timestamp_ms,
+        new_belief,
+    )
 }
 
 /// Update an active episode's metadata/importance and, when `update.content` is `Some`, its
@@ -140,7 +304,7 @@ pub(crate) fn update_episode_tx(
     tx: &Transaction<'_>,
     existing: &Episode,
     update: &EpisodeUpdate<'_>,
-) -> Result<(), MnemopiError> {
+) -> Result<Option<BeliefObserveOutcome>, MnemopiError> {
     if existing.forgotten || existing.invalidated {
         return Err(MnemopiError::InvalidArgument(format!(
             "cannot update forgotten or invalidated episode `{}`",
@@ -159,7 +323,7 @@ pub(crate) fn update_episode_tx(
              WHERE id = ?4",
             params![safe_importance, now_i64, meta_json, existing.id],
         )?;
-        return Ok(());
+        return Ok(None);
     };
 
     if content_update.new_content.trim().is_empty() {
@@ -244,16 +408,33 @@ pub(crate) fn update_episode_tx(
         "INSERT INTO fts_episodes (episode_id, content) VALUES (?1, ?2)",
         params![existing.id, content_update.new_content],
     )?;
+
     if content_changed {
-        reindex_episode_relations_tx(
+        BeliefLedger::remove_episodes_tx(
+            tx,
+            Some(&existing.scope_key),
+            slice::from_ref(&existing.id),
+        )?;
+        tx.execute(
+            "DELETE FROM facts WHERE episode_id = ?1",
+            params![existing.id],
+        )?;
+        tx.execute(
+            "DELETE FROM triples WHERE episode_id = ?1",
+            params![existing.id],
+        )?;
+        return index_episode_relations_and_belief_tx(
             tx,
             &existing.scope_key,
             &existing.id,
-            content_update,
+            content_update.new_content,
+            content_update.belief_authority,
+            content_update.explicit_belief.as_ref(),
             update.now_ms,
-        )?;
+        );
     }
-    Ok(())
+
+    Ok(None)
 }
 
 /// Permanently hide an episode (`forgotten = 1`), persist updated metadata, purge its FTS5/fact/
