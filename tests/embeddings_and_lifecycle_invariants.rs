@@ -1,11 +1,12 @@
 //! Regression and invariant integration tests covering credential scrubbing on malformed HTTP 200
 //! responses, monotonic hybrid+polyphonic fusion with MMR & `exclude_session`, per-row embedding
 //! fingerprint integrity, strict scope isolation in lifecycle hooks, immediate in-flight HTTP
-//! cancellation, and automatic `embedding_metadata` seeding on fresh writes and migrations.
+//! cancellation, automatic `embedding_metadata` seeding on fresh writes and migrations, and
+//! `CS-28`/`CS-77` documentation header and citation hygiene.
 
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -1327,5 +1328,213 @@ async fn unfiltered_queue_status_computes_oldest_pending_timestamp_beyond_scope_
         status.oldest_pending_created_at_ms,
         Some(oldest_beyond_cap_ms),
         "oldest_pending_created_at_ms must reflect the full working_memory table, not only capped scopes"
+    );
+}
+
+fn collect_rust_files_sorted(root: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<PathBuf> = fs::read_dir(root)
+        .expect("read source directory")
+        .map(|entry| entry.expect("read directory entry").path())
+        .collect();
+    entries.sort();
+    for entry_path in entries {
+        if entry_path.is_dir() {
+            collect_rust_files_sorted(&entry_path, out);
+        } else if entry_path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            out.push(entry_path);
+        }
+    }
+}
+
+fn extract_line_comment(line: &str) -> Option<&str> {
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut prev_slash_byte: Option<usize> = None;
+
+    for (byte_idx, ch) in line.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            prev_slash_byte = None;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            prev_slash_byte = None;
+            continue;
+        }
+        if ch == '/' {
+            if let Some(start_byte) = prev_slash_byte {
+                return line.get(start_byte..);
+            }
+            prev_slash_byte = Some(byte_idx);
+        } else {
+            prev_slash_byte = None;
+        }
+    }
+    None
+}
+
+fn has_unresolved_tracker_id(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0_usize;
+
+    while pos < len {
+        let is_p = matches!(bytes.get(pos), Some(b'P' | b'p'));
+        let prev_is_ident = pos
+            .checked_sub(1)
+            .and_then(|prev| bytes.get(prev))
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
+        if is_p && !prev_is_ident {
+            let mut cursor = pos + 1;
+            let digits_before_start = cursor;
+            while bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
+                cursor += 1;
+            }
+            if cursor > digits_before_start && bytes.get(cursor) == Some(&b'-') {
+                cursor += 1;
+                let digits_after_start = cursor;
+                while bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
+                    cursor += 1;
+                }
+                let next_is_ident = bytes
+                    .get(cursor)
+                    .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
+                if cursor > digits_after_start && !next_is_ident {
+                    return true;
+                }
+            }
+        }
+        pos += 1;
+    }
+    false
+}
+
+fn find_forbidden_milestone_or_tracker_label(text: &str) -> Option<&'static str> {
+    let forbidden_batch = ["wa", "ve"].concat();
+    let forbidden_stage = ["pha", "se"].concat();
+    let superseded_roadmap_section = ["§", "7"].concat();
+
+    if text.contains(&superseded_roadmap_section) {
+        return Some("superseded roadmap section citation");
+    }
+    if has_unresolved_tracker_id(text) {
+        return Some("unresolved tracker identifier");
+    }
+    for word in text.split(|ch: char| !ch.is_ascii_alphanumeric()) {
+        if word.eq_ignore_ascii_case(&forbidden_batch) {
+            return Some("milestone batch label");
+        }
+        if word.eq_ignore_ascii_case(&forbidden_stage) {
+            return Some("milestone stage label");
+        }
+    }
+    None
+}
+
+fn file_starts_with_inner_doc_comment(contents: &str) -> bool {
+    for raw_line in contents.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("#![") {
+            continue;
+        }
+        return trimmed.starts_with("//!");
+    }
+    false
+}
+
+#[test]
+fn crate_sources_and_docs_begin_with_doc_headers_and_omit_unresolved_milestone_labels() {
+    // Verify the detector rejects every forbidden pattern and accepts resolved RFC citations.
+    let sample_tracker = format!("//! Hybrid reranking (`[{}-05]`).", ["P", "1"].concat());
+    let sample_batch_comment = format!(
+        "/// Migration for existing {} 1 databases.",
+        ["Wa", "ve"].concat()
+    );
+    let sample_stage_step = format!(
+        "    // {} 2: Reopen with a different model.",
+        ["Pha", "se"].concat()
+    );
+    let sample_roadmap_ref = format!(
+        "//! Crate docs (RFC-0001 {}7 {} 2).",
+        "§",
+        ["Pha", "se"].concat()
+    );
+    assert_eq!(
+        find_forbidden_milestone_or_tracker_label(&sample_tracker),
+        Some("unresolved tracker identifier")
+    );
+    assert_eq!(
+        find_forbidden_milestone_or_tracker_label(&sample_batch_comment),
+        Some("milestone batch label")
+    );
+    assert_eq!(
+        find_forbidden_milestone_or_tracker_label(&sample_stage_step),
+        Some("milestone stage label")
+    );
+    assert_eq!(
+        find_forbidden_milestone_or_tracker_label(&sample_roadmap_ref),
+        Some("superseded roadmap section citation")
+    );
+    assert_eq!(
+        find_forbidden_milestone_or_tracker_label(
+            "//! Memory backend (RFC-0001 §4.4 Slot 2, RFC-0001 R19, CS-37)."
+        ),
+        None
+    );
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut rust_files = Vec::new();
+    collect_rust_files_sorted(&manifest_dir.join("src"), &mut rust_files);
+    collect_rust_files_sorted(&manifest_dir.join("tests"), &mut rust_files);
+    assert!(
+        !rust_files.is_empty(),
+        "expected crate source and integration test files under manifest dir"
+    );
+
+    let mut violations = Vec::new();
+    for file_path in &rust_files {
+        let rel = file_path
+            .strip_prefix(&manifest_dir)
+            .unwrap_or(file_path)
+            .display()
+            .to_string();
+        let contents = fs::read_to_string(file_path).expect("read rust source file");
+
+        if !file_starts_with_inner_doc_comment(&contents) {
+            violations.push(format!(
+                "{rel}: missing leading `//!` file doc comment (CS-28)"
+            ));
+        }
+
+        for (line_idx, line) in contents.lines().enumerate() {
+            if let Some(comment) = extract_line_comment(line) {
+                if let Some(reason) = find_forbidden_milestone_or_tracker_label(comment) {
+                    let line_number = line_idx + 1;
+                    violations.push(format!("{rel}:{line_number}: {reason}: {comment}"));
+                }
+            }
+        }
+    }
+
+    let readme_path = manifest_dir.join("README.md");
+    let readme_contents = fs::read_to_string(&readme_path).expect("read README.md");
+    for (line_idx, line) in readme_contents.lines().enumerate() {
+        if let Some(reason) = find_forbidden_milestone_or_tracker_label(line) {
+            let line_number = line_idx + 1;
+            violations.push(format!("README.md:{line_number}: {reason}: {line}"));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "CS-28/CS-77 violations found:\n{}",
+        violations.join("\n")
     );
 }

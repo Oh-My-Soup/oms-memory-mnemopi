@@ -1,4 +1,4 @@
-//! Integration tests for Wave 2A dense neural embeddings (`OpenAiCompatibleEmbeddingProvider`,
+//! Integration tests for dense neural embeddings (`OpenAiCompatibleEmbeddingProvider`,
 //! `LocalDenseEmbeddingProvider`, hybrid dense+lexical cosine/BM25 reranking, SQLite fingerprint
 //! persistence & rebuilds), live turn/tool lifecycle hooks, `MemoryVisibilityScope` isolation,
 //! and `/memory` maintenance operations.
@@ -696,7 +696,7 @@ async fn persisted_embedding_fingerprint_detects_model_and_dimension_changes_and
     let scope = project_scope("rebuild-workspace");
     let skey = scope_key(&scope);
 
-    // Phase 1: Populate with default hash-ngram:v1 (128d) and persist active metadata.
+    // Step 1: Populate with default hash-ngram:v1 (128d) and persist active metadata.
     {
         let mem_v1 = MnemopiMemorySystem::open(&db_path).expect("open db v1");
         mem_v1
@@ -726,7 +726,7 @@ async fn persisted_embedding_fingerprint_detects_model_and_dimension_changes_and
         drop(mem_v1);
     }
 
-    // Phase 2: Reopen with a different model & dimension (local TF-IDF 64d) -> stale detected!
+    // Step 2: Reopen with a different model & dimension (local TF-IDF 64d) -> stale detected!
     {
         let tfidf_64: Arc<dyn EmbeddingProvider> =
             Arc::new(LocalDenseEmbeddingProvider::offline_tfidf(64).expect("tfidf 64d"));

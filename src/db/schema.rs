@@ -317,8 +317,9 @@ pub(super) fn configure_and_init_schema(
     add_embedding_metadata_columns(conn)
 }
 
-/// Add additive embedding fingerprint columns to `episodic_memory` on existing Wave 1 databases
-/// and backfill deterministic fingerprints from stored `embedding_blob` byte lengths.
+/// Add additive embedding fingerprint columns to `episodic_memory` on pre-existing databases
+/// that lack them, and backfill deterministic fingerprints from stored `embedding_blob` byte
+/// lengths.
 fn add_embedding_metadata_columns(conn: &Connection) -> Result<(), MnemopiError> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let columns = tx

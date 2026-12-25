@@ -1,5 +1,5 @@
 //! `oms-memory-mnemopi` — Pure-Rust Mnemopi cognitive memory backend for OMS v2
-//! (RFC-0001 v5 §4.4 Slot 2, §7 Phase 2).
+//! (RFC-0001 §4.4 Slot 2).
 //!
 //! # Key Capabilities
 //! - SQLite WAL + FTS5 (`porter unicode61`) persistent & in-memory storage (`db`)

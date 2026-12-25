@@ -1,6 +1,6 @@
 //! Remote OpenAI-compatible `/v1/embeddings` provider routed through
 //! [`oms_security_runtime::ScopedHttpCredentialBroker`] (`reqwest` + `rustls-tls`) with
-//! strict `RedirectPolicy::DenyAll` (`R19`), bounded batching/timeouts, secret scrubbing,
+//! strict `RedirectPolicy::DenyAll` (`RFC-0001 R19`), bounded batching/timeouts, secret scrubbing,
 //! and pre-delta retry via `oms-provider-support::retry`.
 
 use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
@@ -48,7 +48,7 @@ const FORBIDDEN_EXTRA_HEADERS: &[&str] = &[
 /// Configuration for [`OpenAiCompatibleEmbeddingProvider`].
 ///
 /// Holds only an opaque [`SecretHandleId`] (never raw API keys) and enforces
-/// [`RedirectPolicy::DenyAll`] (`R19`).
+/// [`RedirectPolicy::DenyAll`] (`RFC-0001 R19`).
 #[derive(Clone)]
 pub struct OpenAiEmbeddingConfig {
     pub base_url: String,
@@ -174,7 +174,7 @@ impl OpenAiEmbeddingConfig {
     }
 
     /// Set the explicit redirect policy. Only [`RedirectPolicy::DenyAll`] is permitted by
-    /// [`OpenAiCompatibleEmbeddingProvider::new`] (`R19`).
+    /// [`OpenAiCompatibleEmbeddingProvider::new`] (`RFC-0001 R19`).
     pub fn with_redirect_policy(mut self, policy: RedirectPolicy) -> Self {
         self.redirect_policy = policy;
         self
@@ -190,7 +190,7 @@ impl OpenAiEmbeddingConfig {
 /// Resolve an OpenAI-compatible base URL into its canonical `/v1/embeddings` endpoint URL.
 ///
 /// Enforces `http`/`https` schemes, non-empty host, and rejects embedded URL userinfo,
-/// query strings, or fragments (`R19`).
+/// query strings, or fragments (`RFC-0001 R19`).
 pub fn resolve_embeddings_endpoint(base_url: &str) -> Result<String, MnemopiError> {
     let trimmed = base_url.trim();
     if trimmed.is_empty() {
@@ -237,7 +237,7 @@ pub fn resolve_embeddings_endpoint(base_url: &str) -> Result<String, MnemopiErro
 
 /// Register an embedding API secret into [`ScopedHttpCredentialBroker`] locked strictly to
 /// the resolved `/v1/embeddings` origin, exact path prefix, `POST` method, and
-/// [`RedirectPolicy::DenyAll`] (`R19`).
+/// [`RedirectPolicy::DenyAll`] (`RFC-0001 R19`).
 pub fn register_embedding_secret(
     broker: &ScopedHttpCredentialBroker,
     handle: SecretHandleId,
@@ -278,7 +278,8 @@ struct OpenAiEmbeddingRow {
 }
 
 /// Remote OpenAI-compatible `/v1/embeddings` provider backed by [`ScopedHttpCredentialBroker`]
-/// (`reqwest` + `rustls-tls`) with `RedirectPolicy::DenyAll` (`R19`) and bounded pre-delta retry.
+/// (`reqwest` + `rustls-tls`) with `RedirectPolicy::DenyAll` (`RFC-0001 R19`) and bounded
+/// pre-delta retry.
 #[derive(Clone)]
 pub struct OpenAiCompatibleEmbeddingProvider {
     config: OpenAiEmbeddingConfig,
@@ -315,7 +316,7 @@ impl OpenAiCompatibleEmbeddingProvider {
     ) -> Result<Self, MnemopiError> {
         if config.redirect_policy != RedirectPolicy::DenyAll {
             return Err(MnemopiError::InvalidArgument(
-                "OpenAiCompatibleEmbeddingProvider requires RedirectPolicy::DenyAll (R19)"
+                "OpenAiCompatibleEmbeddingProvider requires RedirectPolicy::DenyAll (RFC-0001 R19)"
                     .to_owned(),
             ));
         }
@@ -621,7 +622,7 @@ impl EmbeddingProvider for OpenAiCompatibleEmbeddingProvider {
 }
 
 /// Scrub any credential literals (via `broker`) and credential patterns / excess length
-/// (via `scrub_error_message`) from an embedding diagnostic error (`CS-55`, `R19`).
+/// (via `scrub_error_message`) from an embedding diagnostic error (`CS-55`, `RFC-0001 R19`).
 pub(super) fn scrub_broker_error(
     broker: &ScopedHttpCredentialBroker,
     error: MnemopiError,
@@ -637,7 +638,7 @@ pub(super) fn scrub_broker_error(
 /// unique `0..expected_count` indices, finite components, and exact vector dimensionality.
 ///
 /// Parse errors are scrubbed through `broker` (when provided) and [`scrub_error_message`] so
-/// unexpected upstream JSON string literals can never echo credentials (`CS-55`, `R19`).
+/// unexpected upstream JSON string literals can never echo credentials (`CS-55`, `RFC-0001 R19`).
 pub(super) fn parse_openai_embeddings_response_with_broker(
     body: &[u8],
     expected_count: usize,

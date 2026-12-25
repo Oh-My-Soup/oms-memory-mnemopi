@@ -1,4 +1,4 @@
-//! Comprehensive verification suite for `oms-memory-mnemopi` (RFC-0001 v5 §4.4 Slot 2, §7 Phase 2).
+//! Comprehensive verification suite for `oms-memory-mnemopi` (RFC-0001 §4.4 Slot 2).
 
 #![allow(clippy::let_underscore_must_use, reason = "test code")]
 

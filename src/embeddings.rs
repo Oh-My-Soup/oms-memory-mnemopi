@@ -1,5 +1,5 @@
 //! Pluggable dense neural embedding providers, local offline/daemon dense projectors,
-//! and cosine-similarity + FTS5 BM25 hybrid reranking (`[P1-05]`).
+//! and cosine-similarity + FTS5 BM25 hybrid reranking.
 
 mod hybrid;
 mod local;
