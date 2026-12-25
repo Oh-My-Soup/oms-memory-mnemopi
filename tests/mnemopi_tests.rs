@@ -2018,3 +2018,516 @@ fn a_new_database_can_be_opened_many_times_at_once() {
     }
     std::fs::remove_dir_all(&tmp_dir).unwrap();
 }
+
+/// Forgetting one confirming episode must keep the shared belief row for surviving episodes,
+/// preserving contradiction tombstones and active beliefs until the last supporting episode goes.
+#[test]
+fn forgetting_a_confirming_episode_keeps_shared_belief_and_contradiction_suppression() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let recall_opts = RecallOptions {
+        top_k: 5,
+        near_duplicate_jaccard: None,
+        ..RecallOptions::default()
+    };
+
+    // Part A: Forget the newest confirming episode AFTER the shared belief was contradicted.
+    let scope_after = test_scope("forget-confirming-after-contradiction");
+    let skey_after = scope_key(&scope_after);
+    let ep1 = mem
+        .insert_episode(NewEpisodeInput::new(&skey_after, "Production DB is MySQL"))
+        .expect("insert ep1");
+    let ep2 = mem
+        .insert_episode(NewEpisodeInput::new(
+            &skey_after,
+            "Confirmed: Production DB is MySQL",
+        ))
+        .expect("insert ep2");
+    let ep3 = mem
+        .insert_episode(NewEpisodeInput::new(
+            &skey_after,
+            "Production DB is PostgreSQL",
+        ))
+        .expect("insert ep3");
+
+    let b1 = mem
+        .observe_belief(BeliefObservation::new(
+            &skey_after,
+            "db:engine",
+            "MySQL",
+            &ep1.id,
+        ))
+        .expect("observe ep1")
+        .belief;
+    let confirmed = mem
+        .observe_belief(BeliefObservation::new(
+            &skey_after,
+            "db:engine",
+            "MySQL",
+            &ep2.id,
+        ))
+        .expect("confirm with ep2");
+    assert_eq!(confirmed.belief.belief_id, b1.belief_id);
+    assert_eq!(confirmed.belief.episode_id, ep2.id);
+
+    let contradicted = mem
+        .observe_belief(BeliefObservation::new(
+            &skey_after,
+            "db:engine",
+            "PostgreSQL",
+            &ep3.id,
+        ))
+        .expect("contradict with ep3");
+    assert_eq!(
+        contradicted.contradicted_belief_ids,
+        vec![b1.belief_id.clone()]
+    );
+
+    mem.edit_memory(MemoryEditOp::Forget {
+        episode_id: ep2.id.clone(),
+    })
+    .expect("forget ep2");
+
+    let hits_after_forget = mem
+        .recall(&scope_after, "Production DB", &recall_opts)
+        .expect("recall after forgetting ep2");
+    let hit_ids: Vec<&str> = hits_after_forget
+        .iter()
+        .map(|hit| hit.episode.id.as_str())
+        .collect();
+    assert_eq!(
+        hit_ids,
+        vec![ep3.id.as_str()],
+        "forgetting confirming ep2 must not resurrect contradicted ep1; got {hit_ids:?}"
+    );
+    let beliefs_after_ep2 = mem.list_beliefs(&skey_after).expect("list beliefs");
+    let surviving_b1 = beliefs_after_ep2
+        .iter()
+        .find(|belief| belief.belief_id == b1.belief_id)
+        .expect("contradicted belief tombstone must survive for ep1");
+    assert_eq!(surviving_b1.status, BeliefStatus::Contradicted);
+    assert_eq!(surviving_b1.episode_id, ep1.id);
+
+    // Forgetting the final surviving episode ep1 deletes the now-empty belief tombstone.
+    mem.edit_memory(MemoryEditOp::Forget {
+        episode_id: ep1.id.clone(),
+    })
+    .expect("forget ep1");
+    let beliefs_after_ep1 = mem.list_beliefs(&skey_after).expect("list beliefs");
+    assert!(
+        !beliefs_after_ep1
+            .iter()
+            .any(|belief| belief.belief_id == b1.belief_id),
+        "belief row must be deleted once no supporting episodes survive"
+    );
+
+    // Part B: Forget the newest confirming episode BEFORE a contradiction arrives.
+    let scope_before = test_scope("forget-confirming-before-contradiction");
+    let skey_before = scope_key(&scope_before);
+    let ep_b1 = mem
+        .insert_episode(NewEpisodeInput::new(&skey_before, "Production DB is MySQL"))
+        .expect("insert ep_b1");
+    let ep_b2 = mem
+        .insert_episode(NewEpisodeInput::new(
+            &skey_before,
+            "Confirmed: Production DB is MySQL",
+        ))
+        .expect("insert ep_b2");
+    let ep_b3 = mem
+        .insert_episode(NewEpisodeInput::new(
+            &skey_before,
+            "Production DB is PostgreSQL",
+        ))
+        .expect("insert ep_b3");
+
+    let active_b1 = mem
+        .observe_belief(BeliefObservation::new(
+            &skey_before,
+            "db:engine",
+            "MySQL",
+            &ep_b1.id,
+        ))
+        .expect("observe ep_b1")
+        .belief;
+    mem.observe_belief(BeliefObservation::new(
+        &skey_before,
+        "db:engine",
+        "MySQL",
+        &ep_b2.id,
+    ))
+    .expect("confirm with ep_b2");
+
+    mem.edit_memory(MemoryEditOp::Forget {
+        episode_id: ep_b2.id.clone(),
+    })
+    .expect("forget ep_b2 before contradiction");
+
+    let contra = mem
+        .observe_belief(BeliefObservation::new(
+            &skey_before,
+            "db:engine",
+            "PostgreSQL",
+            &ep_b3.id,
+        ))
+        .expect("contradict with ep_b3");
+    assert!(
+        contra.surprise_score > 0.0,
+        "active belief must survive forgetting ep_b2 so contradiction is detected"
+    );
+    assert_eq!(contra.contradicted_belief_ids, vec![active_b1.belief_id]);
+
+    let hits_before = mem
+        .recall(&scope_before, "Production DB", &recall_opts)
+        .expect("recall after contradiction");
+    let hit_ids_before: Vec<&str> = hits_before
+        .iter()
+        .map(|hit| hit.episode.id.as_str())
+        .collect();
+    assert_eq!(hit_ids_before, vec![ep_b3.id.as_str()]);
+
+    // Part C: Forget the earlier supporting episode first, then the primary confirming episode.
+    let scope_order = test_scope("forget-earlier-then-primary");
+    let skey_order = scope_key(&scope_order);
+    let first_cache = mem
+        .insert_episode(NewEpisodeInput::new(&skey_order, "Cache engine is Redis"))
+        .expect("insert first_cache");
+    let second_cache = mem
+        .insert_episode(NewEpisodeInput::new(
+            &skey_order,
+            "Confirmed: Cache engine is Redis",
+        ))
+        .expect("insert second_cache");
+    mem.observe_belief(BeliefObservation::new(
+        &skey_order,
+        "cache:engine",
+        "Redis",
+        &first_cache.id,
+    ))
+    .expect("observe first_cache");
+    mem.observe_belief(BeliefObservation::new(
+        &skey_order,
+        "cache:engine",
+        "Redis",
+        &second_cache.id,
+    ))
+    .expect("confirm second_cache");
+
+    mem.edit_memory(MemoryEditOp::Forget {
+        episode_id: first_cache.id.clone(),
+    })
+    .expect("forget first_cache");
+    let after_first_cache = mem.list_beliefs(&skey_order).expect("list beliefs");
+    assert_eq!(after_first_cache.len(), 1);
+    assert_eq!(after_first_cache[0].episode_id, second_cache.id);
+
+    mem.edit_memory(MemoryEditOp::Forget {
+        episode_id: second_cache.id.clone(),
+    })
+    .expect("forget second_cache");
+    assert_eq!(
+        mem.list_beliefs(&skey_order).expect("list beliefs"),
+        Vec::new(),
+        "forgetting first_cache then second_cache must delete the belief rather than reviving forgotten first_cache"
+    );
+}
+
+/// A belief can cite an episode of another scope, and must not outlive that episode's support.
+#[test]
+fn removing_an_episode_updates_beliefs_that_cite_it_from_another_scope() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let source = scope_key(&test_scope("cross-scope-source"));
+    let citing = scope_key(&test_scope("cross-scope-citing"));
+    let forgotten = mem
+        .insert_episode(NewEpisodeInput::new(&source, "Production DB is MySQL"))
+        .expect("insert forgotten");
+    let invalidated = mem
+        .insert_episode(NewEpisodeInput::new(&source, "Cache engine is Redis"))
+        .expect("insert invalidated");
+    mem.observe_belief(BeliefObservation::new(
+        &citing,
+        "db:engine",
+        "MySQL",
+        &forgotten.id,
+    ))
+    .expect("cite forgotten");
+    let cache_belief = mem
+        .observe_belief(BeliefObservation::new(
+            &citing,
+            "cache:engine",
+            "Redis",
+            &invalidated.id,
+        ))
+        .expect("cite invalidated")
+        .belief;
+
+    mem.edit_memory(MemoryEditOp::Forget {
+        episode_id: forgotten.id,
+    })
+    .expect("forget");
+    mem.edit_memory(MemoryEditOp::Invalidate {
+        episode_id: invalidated.id,
+        reason: "cache replaced".to_owned(),
+    })
+    .expect("invalidate");
+
+    let beliefs = mem.list_beliefs(&citing).expect("list beliefs");
+    assert_eq!(
+        beliefs.len(),
+        1,
+        "the forgotten claim must be gone: {beliefs:?}"
+    );
+    assert_eq!(beliefs[0].belief_id, cache_belief.belief_id);
+    assert_eq!(beliefs[0].status, BeliefStatus::Superseded);
+}
+
+/// Invalidating one supporting episode detaches it while other support remains, and supersedes
+/// the active belief once all supporting episodes have been invalidated (in either order).
+#[test]
+fn invalidating_a_supporting_episode_preserves_belief_until_all_support_is_invalidated() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let recall_opts = RecallOptions {
+        top_k: 5,
+        near_duplicate_jaccard: None,
+        ..RecallOptions::default()
+    };
+
+    for (label, invalidate_primary_first) in [
+        ("invalidate-primary-first", true),
+        ("invalidate-supporting-first", false),
+    ] {
+        let scope = test_scope(label);
+        let skey = scope_key(&scope);
+        let ep1 = mem
+            .insert_episode(NewEpisodeInput::new(&skey, "Deploy target is eu-west-1"))
+            .expect("insert ep1");
+        let ep2 = mem
+            .insert_episode(NewEpisodeInput::new(
+                &skey,
+                "Confirmed deploy target is eu-west-1",
+            ))
+            .expect("insert ep2");
+        let b1 = mem
+            .observe_belief(BeliefObservation::new(
+                &skey,
+                "deploy_target:is",
+                "eu-west-1",
+                &ep1.id,
+            ))
+            .expect("observe ep1")
+            .belief;
+        mem.observe_belief(BeliefObservation::new(
+            &skey,
+            "deploy_target:is",
+            "eu-west-1",
+            &ep2.id,
+        ))
+        .expect("confirm ep2");
+
+        let (first, second) = if invalidate_primary_first {
+            (&ep2, &ep1)
+        } else {
+            (&ep1, &ep2)
+        };
+
+        mem.edit_memory(MemoryEditOp::Invalidate {
+            episode_id: first.id.clone(),
+            reason: "stale source".to_owned(),
+        })
+        .expect("invalidate first episode");
+
+        let beliefs_mid = mem.list_beliefs(&skey).expect("list beliefs mid");
+        assert_eq!(beliefs_mid.len(), 1);
+        assert_eq!(beliefs_mid[0].belief_id, b1.belief_id);
+        assert_eq!(
+            beliefs_mid[0].status,
+            BeliefStatus::Active,
+            "{label}: belief must stay Active while surviving episode remains"
+        );
+        assert_eq!(beliefs_mid[0].episode_id, second.id);
+
+        let hits_mid = mem
+            .recall(&scope, "Deploy target eu-west-1", &recall_opts)
+            .expect("recall mid");
+        assert_eq!(hits_mid.len(), 1);
+        assert_eq!(hits_mid[0].episode.id, second.id);
+        assert_eq!(hits_mid[0].belief_status, EpisodeBeliefStatus::Active);
+
+        mem.edit_memory(MemoryEditOp::Invalidate {
+            episode_id: second.id.clone(),
+            reason: "region retired".to_owned(),
+        })
+        .expect("invalidate second episode");
+
+        let beliefs_end = mem.list_beliefs(&skey).expect("list beliefs end");
+        assert_eq!(beliefs_end.len(), 1);
+        assert_eq!(
+            beliefs_end[0].status,
+            BeliefStatus::Superseded,
+            "{label}: belief must become Superseded once all supporting episodes are invalidated"
+        );
+        let hits_end = mem
+            .recall(&scope, "Deploy target eu-west-1", &recall_opts)
+            .expect("recall end");
+        assert_eq!(hits_end, Vec::new());
+    }
+}
+
+/// Deleting a session whose retained message confirmed a shared belief must not delete the belief
+/// or resurrect a contradicted surviving episode in the project scope.
+#[tokio::test]
+async fn deleting_a_session_keeps_shared_belief_suppression_for_surviving_episodes() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let project = test_scope("session-delete-shared-belief");
+    let skey = scope_key(&project);
+
+    let ep_mysql = mem
+        .insert_episode(NewEpisodeInput::new(&skey, "Production DB is MySQL"))
+        .expect("insert ep_mysql");
+    retain(
+        &mem,
+        1,
+        1,
+        &message_payload(MessageRole::User, "Confirmed: Production DB is MySQL"),
+        &project,
+    )
+    .await
+    .expect("retain confirming session message");
+    let session_ep_id = "ep_ret:1:1:1:mnemopi";
+    let ep_pg = mem
+        .insert_episode(NewEpisodeInput::new(&skey, "Production DB is PostgreSQL"))
+        .expect("insert ep_pg");
+
+    let b1 = mem
+        .observe_belief(BeliefObservation::new(
+            &skey,
+            "db:engine",
+            "MySQL",
+            &ep_mysql.id,
+        ))
+        .expect("observe mysql")
+        .belief;
+    mem.observe_belief(BeliefObservation::new(
+        &skey,
+        "db:engine",
+        "MySQL",
+        session_ep_id,
+    ))
+    .expect("confirm mysql from session 1");
+    mem.observe_belief(BeliefObservation::new(
+        &skey,
+        "db:engine",
+        "PostgreSQL",
+        &ep_pg.id,
+    ))
+    .expect("contradict with postgres");
+
+    mem.delete_scope(&ExecutionContextScope::Session {
+        session_id: SessionId::new(1),
+        branch_id: BranchId::new(1),
+    })
+    .await
+    .expect("delete session 1");
+
+    let hits = mem
+        .recall(
+            &project,
+            "Production DB",
+            &RecallOptions {
+                top_k: 5,
+                near_duplicate_jaccard: None,
+                ..RecallOptions::default()
+            },
+        )
+        .expect("recall after deleting session 1");
+    let hit_ids: Vec<&str> = hits.iter().map(|hit| hit.episode.id.as_str()).collect();
+    assert_eq!(
+        hit_ids,
+        vec![ep_pg.id.as_str()],
+        "deleting session 1 must not resurrect contradicted ep_mysql; got {hit_ids:?}"
+    );
+
+    let beliefs = mem.list_beliefs(&skey).expect("list beliefs");
+    let kept_b1 = beliefs
+        .iter()
+        .find(|belief| belief.belief_id == b1.belief_id)
+        .expect("contradicted belief must survive for ep_mysql");
+    assert_eq!(kept_b1.status, BeliefStatus::Contradicted);
+    assert_eq!(kept_b1.episode_id, ep_mysql.id);
+
+    let supporting_json: String = mem
+        .store()
+        .lock()
+        .expect("lock sqlite")
+        .query_row(
+            "SELECT supporting_episodes_json FROM belief_ledger WHERE belief_id = ?1",
+            [&b1.belief_id],
+            |row| row.get(0),
+        )
+        .expect("read supporting_episodes_json");
+    assert!(
+        !supporting_json.contains(session_ep_id),
+        "deleted session episode id must not remain in supporting_episodes_json: {supporting_json}"
+    );
+}
+
+/// Quoted whitespace around predicates must not emit empty canonical relations or block later
+/// working memory items from consolidating in the same scope.
+#[test]
+fn quoted_whitespace_in_working_memory_does_not_poison_consolidation() {
+    for blank_relation in [
+        "separator is ' '",
+        "delimiter is \" \"",
+        "indent is '\t'",
+        "\" \" is whitespace",
+        "nested is '\" \"'",
+        "padding = '   '",
+    ] {
+        assert_eq!(
+            extract_relations_from_text(blank_relation),
+            Vec::new(),
+            "quoted whitespace in `{blank_relation}` must not produce a relation"
+        );
+    }
+
+    let valid = extract_relations_from_text("deploy_target is ' eu-west-1 '");
+    assert_eq!(valid.len(), 1);
+    assert_eq!(valid[0].subject, "deploy_target");
+    assert_eq!(valid[0].predicate, "is");
+    assert_eq!(valid[0].object, "eu-west-1");
+
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let scope = test_scope("quoted-whitespace-consolidate");
+    let skey = scope_key(&scope);
+
+    for (offset, content) in [
+        (1_000_u64, "separator is ' '"),
+        (2_000, "delimiter is \" \""),
+        (3_000, "indent is '\t'"),
+        (4_000, "\" \" is whitespace"),
+        (5_000, "Gateway depends on Redis"),
+        (6_000, "deploy_target is 'eu-west-1'"),
+    ] {
+        let mut item = WorkingMemoryInput::new(&skey, "sess-1", content);
+        item.created_at_ms = Some(1_750_000_000_000 + offset);
+        mem.retain_working(item).expect("retain working item");
+    }
+
+    let report = mem
+        .consolidate(&scope)
+        .expect("quoted whitespace must not poison consolidation");
+    assert_eq!(report.promoted_episode_ids.len(), 6);
+    assert_eq!(report.extracted_facts, 2);
+    assert_eq!(report.extracted_triples, 2);
+    assert_eq!(report.beliefs_recorded, 1);
+
+    let follow_up = mem.consolidate(&scope).expect("second consolidate");
+    assert_eq!(follow_up.promoted_episode_ids, Vec::<String>::new());
+
+    let hits = mem
+        .recall(&scope, "Gateway Redis", &RecallOptions::default())
+        .expect("recall later consolidated item");
+    assert!(
+        hits.iter()
+            .any(|hit| hit.episode.content == "Gateway depends on Redis"),
+        "later working memory item must be consolidated and recallable; got {hits:?}"
+    );
+}
