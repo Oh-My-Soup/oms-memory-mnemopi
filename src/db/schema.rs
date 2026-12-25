@@ -99,12 +99,21 @@ fn add_retained_text_column(conn: &Connection) -> Result<(), MnemopiError> {
     Ok(())
 }
 
+/// Merge the full-text index. FTS5 only marks deleted entries, and this removes their words.
+pub(crate) fn merge_fts_index_tx(tx: &Transaction<'_>) -> Result<(), MnemopiError> {
+    tx.execute(
+        "INSERT INTO fts_episodes (fts_episodes) VALUES ('optimize')",
+        [],
+    )?;
+    Ok(())
+}
+
 /// Write the whole WAL back and empty it, so that deleted content is not left in it.
-pub(super) fn truncate_wal(conn: &Connection) -> Result<(), MnemopiError> {
+pub(crate) fn truncate_wal(conn: &Connection) -> Result<(), MnemopiError> {
     let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| row.get(0))?;
     if busy != 0 {
         return Err(MnemopiError::Internal(
-            "the memory was deleted, but another process is reading the database, so old bytes can remain in its write-ahead log; delete the scope again".to_owned(),
+            "the memory was deleted, but another process is reading the database, so old bytes can remain in its write-ahead log until every process has closed it".to_owned(),
         ));
     }
     Ok(())
@@ -274,18 +283,6 @@ pub(super) fn configure_and_init_schema(
          CREATE INDEX IF NOT EXISTS idx_retention_session
              ON retention_log(session_id, branch_id);
 
-         CREATE TABLE IF NOT EXISTS contribution_blobs (
-             scope_key   TEXT NOT NULL,
-             blob_ref    TEXT NOT NULL,
-             sha256_hex  TEXT NOT NULL,
-             bytes       BLOB NOT NULL,
-             PRIMARY KEY (scope_key, blob_ref)
-         );
-         CREATE INDEX IF NOT EXISTS idx_blobs_scope
-             ON contribution_blobs(scope_key);
-         CREATE INDEX IF NOT EXISTS idx_blobs_ref
-             ON contribution_blobs(blob_ref);
-
          CREATE TABLE IF NOT EXISTS deleted_scopes (
              scope_key      TEXT PRIMARY KEY,
              scope_json     TEXT NOT NULL,
@@ -312,6 +309,7 @@ pub(super) fn configure_and_init_schema(
 
          COMMIT;",
     )?;
+    create_blob_table(conn)?;
     add_retained_text_column(conn)?;
     keep_one_active_belief(conn)?;
     add_embedding_metadata_columns(conn)
@@ -499,6 +497,56 @@ fn add_embedding_metadata_columns(conn: &Connection) -> Result<(), MnemopiError>
         }
     }
 
+    tx.commit()?;
+    Ok(())
+}
+
+/// Create the table of the texts that prompts get. In the first build a text belonged to one scope
+/// only, so give each scope that uses it a copy. Otherwise one scope would delete it for all.
+fn create_blob_table(conn: &Connection) -> Result<(), MnemopiError> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let is_shared: bool = tx.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM pragma_table_info('contribution_blobs')
+             WHERE name = 'scope_key' AND pk = 0
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    if is_shared {
+        tx.execute_batch("ALTER TABLE contribution_blobs RENAME TO shared_blobs;")?;
+    }
+
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS contribution_blobs (
+             scope_key   TEXT NOT NULL,
+             blob_ref    TEXT NOT NULL,
+             sha256_hex  TEXT NOT NULL,
+             bytes       BLOB NOT NULL,
+             PRIMARY KEY (scope_key, blob_ref)
+         );",
+    )?;
+    if is_shared {
+        tx.execute_batch(
+            "INSERT INTO contribution_blobs (scope_key, blob_ref, sha256_hex, bytes)
+             SELECT scope_key, blob_ref, sha256_hex, bytes FROM shared_blobs;
+
+             INSERT OR IGNORE INTO contribution_blobs (scope_key, blob_ref, sha256_hex, bytes)
+             SELECT e.scope_key, b.blob_ref, b.sha256_hex, b.bytes
+             FROM episodic_memory e
+             JOIN shared_blobs b ON b.blob_ref = e.blob_ref
+             WHERE e.forgotten = 0;
+
+             DROP TABLE shared_blobs;",
+        )?;
+    }
+
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_blobs_scope
+             ON contribution_blobs(scope_key);
+         CREATE INDEX IF NOT EXISTS idx_blobs_ref
+             ON contribution_blobs(blob_ref);",
+    )?;
     tx.commit()?;
     Ok(())
 }

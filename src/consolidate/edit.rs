@@ -18,9 +18,21 @@ use crate::{
     db::{
         DEFAULT_EMBEDDING_DIM, EmbeddingFingerprint, Episode, MnemopiError, canonical_text,
         encode_binary_sign_vector, encode_f32_blob, hash_ngram_embed, insert_fact_conn,
-        insert_triple_conn, normalize_vector, sanitize_finite_f64, u64_to_i64,
+        insert_triple_conn, merge_fts_index_tx, normalize_vector, sanitize_finite_f64, u64_to_i64,
     },
 };
+
+/// Metadata that a forgotten episode keeps: its audit, the session that it is deleted with, and the
+/// digest by which a retained exchange is recognized when it is delivered again. Everything else can
+/// describe the forgotten text, also what a library user put there.
+const FORGOTTEN_METADATA_KEYS: [&str; 6] = [
+    "audit_trail",
+    "branch_id",
+    "forget_reason",
+    "forgotten_at_ms",
+    "payload_ref",
+    "session_id",
+];
 
 /// Explicit structured belief recorded alongside an episode's prose relations.
 pub(crate) struct ExplicitBeliefSpec<'a> {
@@ -353,23 +365,16 @@ pub(crate) fn update_episode_tx(
     let bin_vec = encode_binary_sign_vector(&emb);
     let emb_dim_i64 = i64::try_from(fp.dimensions).unwrap_or(0);
     let new_content_digest = ContentDigest::sha256_of(content_update.new_content.as_bytes());
-    let blob_bytes = content_update
-        .recalled_text
-        .unwrap_or(content_update.new_content)
-        .as_bytes();
-    let new_blob_digest = ContentDigest::sha256_of(blob_bytes);
-    let new_blob_ref = BlobRef::from_sha256_digest(&new_blob_digest);
+    // Text that stays keeps its blob, which can name the origin of the text.
+    let new_blob_ref = if content_changed {
+        let recalled_text = content_update
+            .recalled_text
+            .unwrap_or(content_update.new_content);
+        insert_text_blob_tx(tx, &existing.scope_key, recalled_text)?
+    } else {
+        existing.blob_ref.clone()
+    };
 
-    tx.execute(
-        "INSERT OR IGNORE INTO contribution_blobs (scope_key, blob_ref, sha256_hex, bytes)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![
-            existing.scope_key,
-            new_blob_ref.as_str(),
-            new_blob_digest.as_hex(),
-            blob_bytes,
-        ],
-    )?;
     tx.execute(
         "UPDATE episodic_memory
          SET content = ?1, importance = ?2, embedding_blob = ?3, binary_vec = ?4,
@@ -393,64 +398,104 @@ pub(crate) fn update_episode_tx(
             existing.id,
         ],
     )?;
-    // No deletion would find the old text later, because nothing refers to it any more.
-    tx.execute(
-        "DELETE FROM contribution_blobs
-         WHERE scope_key = ?1 AND blob_ref = ?2
-           AND blob_ref NOT IN (SELECT blob_ref FROM episodic_memory WHERE scope_key = ?1)",
-        params![existing.scope_key, existing.blob_ref.as_str()],
-    )?;
-    tx.execute(
-        "DELETE FROM fts_episodes WHERE episode_id = ?1",
-        params![existing.id],
-    )?;
+    if !content_changed {
+        return Ok(None);
+    }
+
+    remove_replaced_text_tx(tx, existing)?;
+    purge_episode_derived_indexes_tx(tx, &existing.id)?;
     tx.execute(
         "INSERT INTO fts_episodes (episode_id, content) VALUES (?1, ?2)",
         params![existing.id, content_update.new_content],
     )?;
-
-    if content_changed {
-        BeliefLedger::remove_episodes_tx(
-            tx,
-            Some(&existing.scope_key),
-            slice::from_ref(&existing.id),
-        )?;
-        tx.execute(
-            "DELETE FROM facts WHERE episode_id = ?1",
-            params![existing.id],
-        )?;
-        tx.execute(
-            "DELETE FROM triples WHERE episode_id = ?1",
-            params![existing.id],
-        )?;
-        return index_episode_relations_and_belief_tx(
-            tx,
-            &existing.scope_key,
-            &existing.id,
-            content_update.new_content,
-            content_update.belief_authority,
-            content_update.explicit_belief.as_ref(),
-            update.now_ms,
-        );
-    }
-
-    Ok(None)
+    BeliefLedger::remove_episodes_tx(tx, slice::from_ref(&existing.id))?;
+    index_episode_relations_and_belief_tx(
+        tx,
+        &existing.scope_key,
+        &existing.id,
+        content_update.new_content,
+        content_update.belief_authority,
+        content_update.explicit_belief.as_ref(),
+        update.now_ms,
+    )
 }
 
-/// Permanently hide an episode (`forgotten = 1`), persist updated metadata, purge its FTS5/fact/
-/// triple rows, and detach its supporting beliefs inside an open transaction (`CS-85`).
+fn insert_text_blob_tx(
+    tx: &Transaction<'_>,
+    scope_key: &str,
+    text: &str,
+) -> Result<BlobRef, MnemopiError> {
+    let digest = ContentDigest::sha256_of(text.as_bytes());
+    let blob_ref = BlobRef::from_sha256_digest(&digest);
+    tx.execute(
+        "INSERT OR IGNORE INTO contribution_blobs (scope_key, blob_ref, sha256_hex, bytes)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            scope_key,
+            blob_ref.as_str(),
+            digest.as_hex(),
+            text.as_bytes(),
+        ],
+    )?;
+    Ok(blob_ref)
+}
+
+/// Remove the copies of the text that `existing` had before its row was changed: the blob, unless
+/// another episode still has the same one, and the working memory that it was promoted from.
+///
+/// No deletion would find them later, because nothing refers to them any more.
+fn remove_replaced_text_tx(tx: &Transaction<'_>, existing: &Episode) -> Result<(), MnemopiError> {
+    // Older builds left the reference to the blob in a forgotten row.
+    tx.execute(
+        "DELETE FROM contribution_blobs
+         WHERE scope_key = ?1 AND blob_ref = ?2
+           AND blob_ref NOT IN (
+               SELECT blob_ref FROM episodic_memory WHERE scope_key = ?1 AND forgotten = 0
+           )",
+        params![existing.scope_key, existing.blob_ref.as_str()],
+    )?;
+    tx.execute(
+        "DELETE FROM working_memory WHERE scope_key = ?1 AND consolidated = 1 AND content = ?2",
+        params![existing.scope_key, existing.content],
+    )?;
+    Ok(())
+}
+
+/// Remove an episode's text and everything derived from it inside an open transaction (`CS-85`).
+///
+/// An empty row with `forgotten = 1` stays, so that neither a repeated retention nor an import can
+/// store the episode again under its ID. It keeps only [`FORGOTTEN_METADATA_KEYS`] of
+/// `new_metadata`. Call [`crate::db::truncate_wal`] after the commit.
 pub(crate) fn forget_episode_tx(
     tx: &Transaction<'_>,
     existing: &Episode,
     new_metadata: &serde_json::Value,
 ) -> Result<(), MnemopiError> {
-    let meta_json = serde_json::to_string(new_metadata)?;
+    let kept_metadata: serde_json::Map<String, serde_json::Value> = FORGOTTEN_METADATA_KEYS
+        .into_iter()
+        .filter_map(|key| Some((key.to_owned(), new_metadata.get(key)?.clone())))
+        .collect();
+    let empty_digest = ContentDigest::sha256_of(b"");
     tx.execute(
-        "UPDATE episodic_memory SET forgotten = 1, metadata_json = ?1 WHERE id = ?2",
-        params![meta_json, existing.id],
+        "UPDATE episodic_memory
+         SET forgotten = 1, content = '', embedding_blob = X'', binary_vec = X'',
+             content_digest = ?1, blob_ref = ?2, metadata_json = ?3
+         WHERE id = ?4",
+        params![
+            empty_digest.as_hex(),
+            BlobRef::from_sha256_digest(&empty_digest).as_str(),
+            serde_json::to_string(&kept_metadata)?,
+            existing.id,
+        ],
+    )?;
+    remove_replaced_text_tx(tx, existing)?;
+    tx.execute(
+        "DELETE FROM reward_ledger WHERE episode_id = ?1",
+        params![existing.id],
     )?;
     purge_episode_derived_indexes_tx(tx, &existing.id)?;
-    BeliefLedger::remove_episodes_tx(tx, Some(&existing.scope_key), slice::from_ref(&existing.id))?;
+    merge_fts_index_tx(tx)?;
+    BeliefLedger::remove_episodes_tx(tx, slice::from_ref(&existing.id))?;
     Ok(())
 }
 
@@ -468,6 +513,6 @@ pub(crate) fn invalidate_episode_tx(
         params![meta_json, existing.id],
     )?;
     purge_episode_derived_indexes_tx(tx, &existing.id)?;
-    BeliefLedger::invalidate_episode_tx(tx, &existing.scope_key, &existing.id)?;
+    BeliefLedger::invalidate_episode_tx(tx, &existing.id)?;
     Ok(())
 }

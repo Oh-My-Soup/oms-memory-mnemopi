@@ -455,15 +455,18 @@ impl Tool for MemoryRetainTool {
         // Read and hash any workspace evidence strictly via `ctx.host_caps.fs_read` BEFORE
         // acquiring the SQLite lock (`CS-19`).
         let evidence = match &validated.evidence_rel_path {
-            Some(rel_path) => Some(
-                read_and_hash_evidence_via_broker(
+            Some(rel_path) => {
+                let mut evidence = read_and_hash_evidence_via_broker(
                     &ctx.host_caps,
                     &invocation,
                     &ctx.cancel,
                     rel_path,
                 )
-                .await?,
-            ),
+                .await?;
+                // Only the broker needs the original path.
+                evidence.relative_path = (self.redactor)(&evidence.relative_path);
+                Some(evidence)
+            }
             None => None,
         };
 
@@ -503,7 +506,7 @@ impl Tool for MemoryRetainTool {
             if let Some(ev) = &evidence {
                 meta.insert(
                     "evidence_path".to_owned(),
-                    serde_json::Value::String(ev.relative_path.as_str().to_owned()),
+                    serde_json::Value::String(ev.relative_path.clone()),
                 );
                 meta.insert(
                     "evidence_digest".to_owned(),

@@ -4570,3 +4570,188 @@ async fn forgetting_or_rewriting_contradicting_memory_reactivates_replaced_live_
         [] as [oms_memory_mnemopi::BeliefRecord; 0]
     );
 }
+
+/// A forgotten entry keeps its audit trail, but nothing that describes its text.
+#[tokio::test]
+async fn memory_edit_forget_removes_text_and_context_and_keeps_audit_trail() {
+    let store = MnemopiStore::open_in_memory().expect("open store");
+    let scopes = project_scopes("forget-metadata");
+    let retain = MemoryRetainTool::new(store.clone(), scopes.clone(), noop_redactor());
+    let edit = MemoryEditTool::new(store.clone(), scopes, noop_redactor());
+    let retained = retain
+        .execute(
+            make_invocation(
+                MEMORY_RETAIN_TOOL_ID,
+                serde_json::json!({
+                    "content": "The vault code is 4711",
+                    "scope": "project",
+                    "tags": ["vault"],
+                    "context": "The user read 4711 aloud",
+                    "belief": { "subject": "vault", "predicate": "code", "value": "4711" }
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("retain entry");
+    let id = retained.details_json["id"].as_str().expect("id").to_owned();
+
+    edit.execute(
+        make_invocation(
+            MEMORY_EDIT_TOOL_ID,
+            serde_json::json!({ "op": "forget", "id": id, "reason": "User asked" }),
+        ),
+        make_ctx(CancelSignal::never()),
+    )
+    .await
+    .expect("forget entry");
+
+    let entry = store
+        .get_episode(&id)
+        .expect("read entry")
+        .expect("a forgotten entry stays");
+    assert_eq!(entry.content, "");
+    let metadata = entry.metadata.as_object().expect("metadata object");
+    let keys: Vec<&str> = metadata.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            "audit_trail",
+            "branch_id",
+            "forget_reason",
+            "forgotten_at_ms",
+            "session_id"
+        ]
+    );
+    assert_eq!(metadata["audit_trail"][0]["action"], "forget");
+    assert_eq!(metadata["audit_trail"][0]["reason"], "User asked");
+}
+
+/// The size limit of one grant must not apply to a file that only another grant covers.
+#[tokio::test]
+async fn memory_retain_reads_evidence_with_the_limit_of_the_covering_grant() {
+    let store = MnemopiStore::open_in_memory().expect("open store");
+    let retain = MemoryRetainTool::new(store, project_scopes("evidence-grants"), noop_redactor());
+    let proxy = Arc::new(RecordingFsHostCapProxy::new().with_file(
+        "ws",
+        "src/lib.rs",
+        b"pub mod recall;\n".to_vec(),
+    ));
+    let mut invocation = make_invocation(
+        MEMORY_RETAIN_TOOL_ID,
+        serde_json::json!({
+            "content": "Recall is a module",
+            "scope": "project",
+            "evidence_path": "src/lib.rs"
+        }),
+    );
+    invocation.granted_capabilities = vec![
+        fs_read_grant("ws", Some("docs"), Some(4)),
+        fs_read_grant("ws", Some("src"), Some(1024)),
+    ];
+
+    let output = retain
+        .execute(
+            invocation,
+            make_ctx_with_proxy(proxy, CancelSignal::never()),
+        )
+        .await
+        .expect("the second grant covers the file");
+    assert_eq!(output.details_json["evidence"]["byte_size"], 16);
+}
+
+/// Lowercasing can make a tag longer. What `memory_retain` returns must be a valid filter.
+#[tokio::test]
+async fn memory_retain_checks_the_length_of_the_lowercase_tag() {
+    let store = MnemopiStore::open_in_memory().expect("open store");
+    let retain = MemoryRetainTool::new(store, project_scopes("long-tag"), noop_redactor());
+    let tag = "\u{130}".repeat(32);
+    let result = retain
+        .execute(
+            make_invocation(
+                MEMORY_RETAIN_TOOL_ID,
+                serde_json::json!({ "content": "Tagged", "scope": "project", "tags": [tag] }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(SdkError::InvalidArgument(_))),
+        "{result:?}"
+    );
+}
+
+/// The path is needed to read the file, but a secret in it is not stored or returned.
+#[tokio::test]
+async fn memory_retain_redacts_a_secret_in_the_evidence_path() {
+    let store = MnemopiStore::open_in_memory().expect("open store");
+    let retain = MemoryRetainTool::new(
+        store.clone(),
+        project_scopes("evidence-path-secret"),
+        secret_redactor("sk-live-123"),
+    );
+    let path = "logs/sk-live-123.txt";
+    let proxy = Arc::new(RecordingFsHostCapProxy::new().with_file(
+        "ws",
+        path,
+        b"request failed\n".to_vec(),
+    ));
+    let output = retain
+        .execute(
+            make_invocation_with_fs_grant(
+                MEMORY_RETAIN_TOOL_ID,
+                serde_json::json!({
+                    "content": "The request failed",
+                    "scope": "project",
+                    "evidence_path": path
+                }),
+                "ws",
+            ),
+            make_ctx_with_proxy(proxy, CancelSignal::never()),
+        )
+        .await
+        .expect("retain with evidence");
+
+    let id = output.details_json["id"].as_str().expect("id");
+    let stored = store
+        .get_episode(id)
+        .expect("read entry")
+        .expect("entry exists");
+    assert_eq!(
+        stored.metadata["evidence_path"],
+        "logs/[REDACTED:secret].txt"
+    );
+    assert!(!first_text(&output).contains("sk-live-123"));
+    assert!(!output.details_json.to_string().contains("sk-live-123"));
+}
+
+/// `top_k` is a limit for each scope, as the description of the tool says.
+#[tokio::test]
+async fn memory_reflect_applies_top_k_to_each_scope() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let scope = project_scope("reflect-per-scope");
+    for skey in [
+        scope_key(&scope),
+        scope_key(&ExecutionContextScope::UserGlobal),
+    ] {
+        mem.insert_episode(NewEpisodeInput::new(skey, "The zeppelin uses helium"))
+            .expect("store memory");
+    }
+    let scopes = MemoryToolScopes::from_context_scope(scope).expect("project scope");
+    let reflect = MemoryReflectTool::new(mem.store().clone(), scopes);
+    let output = reflect
+        .execute(
+            make_invocation(
+                MEMORY_REFLECT_TOOL_ID,
+                serde_json::json!({ "query": "zeppelin", "scope": "both", "top_k": 1 }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("reflect");
+    let episodes = output.details_json["episodes"]
+        .as_array()
+        .expect("episodes");
+    assert_eq!(episodes.len(), 2);
+    assert_eq!(output.details_json["truncated"], false);
+}

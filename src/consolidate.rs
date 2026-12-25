@@ -24,7 +24,7 @@ use crate::{
         encode_binary_sign_vector, encode_f32_blob, get_episode_conn, hash_ngram_embed,
         insert_episode_tx_with_fingerprint, insert_fact_conn, insert_triple_conn, normalize_vector,
         now_unix_ms, region_from_db, region_to_db, sanitize_finite_f64, sanitize_memory_placement,
-        u64_to_i64,
+        truncate_wal, u64_to_i64,
     },
     recall::{Exchanges, RecallFilter, RecallHit, RecallOptions, recall_with_exchanges_filtered},
 };
@@ -102,7 +102,8 @@ pub enum MemoryEditOp {
         new_content: String,
         new_embedding: Option<Vec<f32>>,
     },
-    /// Permanently hide an episode (`forgotten = 1`) and purge its FTS5, fact, and triple entries.
+    /// Remove an episode's text, vectors, rewards and everything derived from it. An empty entry
+    /// (`forgotten = 1`) stays, so that the episode does not come back.
     Forget { episode_id: String },
     /// Mark an episode as invalidated (`invalidated = 1`), recording `reason`, removing FTS5,
     /// and superseding any active beliefs derived from it.
@@ -576,6 +577,7 @@ pub fn edit_memory(
             })?;
             forget_episode_tx(&tx, &existing, &existing.metadata)?;
             tx.commit()?;
+            truncate_wal(conn)?;
 
             let updated = get_episode_conn(conn, &episode_id)?;
             Ok(MemoryEditResult {
