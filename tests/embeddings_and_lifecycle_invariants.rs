@@ -21,11 +21,12 @@ use oms_contracts::{
 use oms_memory_mnemopi::{
     EmbeddingFingerprint, EmbeddingProvider, HASH_NGRAM_PROVIDER_ID, HashNgramEmbeddingProvider,
     HybridRerankConfig, LocalDaemonEmbeddingConfig, LocalDenseEmbeddingProvider,
-    LocalEmbeddingRunner, MemoryVisibilityScope, MnemopiError, MnemopiMemorySystem,
-    NewEpisodeInput, OpenAiCompatibleEmbeddingProvider, OpenAiEmbeddingConfig, RecallOptions,
-    ScopedRecallOptions, ToolOutcomeHookInput, TurnBeliefClaim, TurnCompletedHookInput,
-    WorkingMemoryInput, hash_ngram_embed, hybrid_dense_lexical_recall, register_embedding_secret,
-    scope_key,
+    LocalEmbeddingRunner, MAX_QUEUE_SCOPES, MemoryMaintenanceOp, MemoryMaintenanceResult,
+    MemoryVisibilityScope, MnemopiError, MnemopiMemorySystem, NewEpisodeInput,
+    OpenAiCompatibleEmbeddingProvider, OpenAiEmbeddingConfig, RebuildEmbeddingsOptions,
+    RecallOptions, ScopedRecallOptions, ToolOutcomeHookInput, TurnBeliefClaim,
+    TurnCompletedHookInput, WorkingMemoryInput, hash_ngram_embed, hybrid_dense_lexical_recall,
+    register_embedding_secret, scope_key, validate_and_normalize_embedding,
 };
 use oms_provider_support::retry::RetryPolicy;
 use oms_sdk::{CancelSignal, MemorySystem};
@@ -989,4 +990,342 @@ async fn first_provider_switch_reports_model_and_dimension_changes_for_fresh_and
     }
 
     fs::remove_dir_all(&dir).expect("clean up temp dir");
+}
+
+#[tokio::test]
+async fn hash_ngram_provider_handles_symbol_and_emoji_text_across_insert_sync_and_rebuild() {
+    let dir = unique_temp_dir("symbol-emoji-embeddings");
+    let db_path = dir.join("mnemopi.sqlite");
+    let scope = project_scope("symbol-emoji-workspace");
+    let skey = scope_key(&scope);
+    let symbol_inputs = ["👍", "...", "???", ":)", "{}"];
+
+    // Direct EmbeddingProvider contract check across default and single-dimension configurations.
+    for dim in [1_usize, 64, 128] {
+        let provider = HashNgramEmbeddingProvider::new(dim).expect("construct hash-ngram provider");
+        let owned_inputs: Vec<String> = symbol_inputs
+            .iter()
+            .map(|&sample| sample.to_owned())
+            .collect();
+        let vectors = provider
+            .embed_batch(&owned_inputs)
+            .await
+            .expect("embed symbol/emoji batch");
+        assert_eq!(vectors.len(), symbol_inputs.len());
+        for (sample, vector) in symbol_inputs.iter().zip(&vectors) {
+            let validated = validate_and_normalize_embedding(vector, dim)
+                .unwrap_or_else(|err| panic!("invalid vector for `{sample}` at {dim}d: {err}"));
+            assert_eq!(validated.len(), dim);
+        }
+    }
+
+    // Exercise insert_episode_embedded, retain_working + sync, retain_exchange, on_turn_completed,
+    // forced rebuild, and provider switching back from a dense provider to default hash-ngram.
+    {
+        let mem = MnemopiMemorySystem::open(&db_path).expect("open mnemopi");
+
+        for sample in symbol_inputs {
+            let ep = mem
+                .insert_episode_embedded(NewEpisodeInput::new(&skey, sample))
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("insert_episode_embedded failed for `{sample}`: {err}")
+                });
+            assert_eq!(ep.embedding.len(), 128);
+            assert!(
+                validate_and_normalize_embedding(&ep.embedding, 128).is_ok(),
+                "stored embedding for `{sample}` must be finite and L2-normalized"
+            );
+        }
+
+        for (idx, sample) in symbol_inputs.iter().enumerate() {
+            mem.retain_working(WorkingMemoryInput::new(
+                &skey,
+                format!("emoji-sess-{idx}"),
+                *sample,
+            ))
+            .expect("stage symbol/emoji working memory");
+        }
+
+        let sync_report = mem
+            .sync(&scope, MemoryVisibilityScope::Project)
+            .await
+            .expect("sync must succeed with symbol/emoji working memory");
+        assert_eq!(sync_report.total_promoted_episodes, symbol_inputs.len());
+
+        let emoji_payload = "👍".as_bytes();
+        mem.retain_exchange(
+            retention_record(
+                "ret:emoji:thumbsup",
+                11,
+                1,
+                emoji_payload,
+                1_760_000_010_000,
+            ),
+            emoji_payload,
+            &scope,
+        )
+        .await
+        .expect("retain emoji chat exchange");
+
+        let turn = TurnCompletedHookInput::new(
+            SessionId::new(12),
+            BranchId::new(1),
+            TurnId::new(1),
+            scope.clone(),
+            ":)",
+            "{}",
+        );
+        let turn_out = mem
+            .on_turn_completed(turn)
+            .await
+            .expect("turn hook with symbol-only messages");
+        assert!(turn_out.staged_working_id.is_some());
+
+        let forced = mem
+            .rebuild_embeddings_with_options(
+                &RebuildEmbeddingsOptions {
+                    scope_filter: None,
+                    force: true,
+                    batch_size: 4,
+                },
+                &CancelSignal::never(),
+            )
+            .await
+            .expect("forced rebuild with default hash-ngram must succeed");
+        assert!(forced.episodes_reembedded >= symbol_inputs.len() * 2 + 2);
+        assert!(
+            mem.diagnose()
+                .expect("diagnose after forced rebuild")
+                .healthy,
+            "database with symbol/emoji episodes must diagnose healthy"
+        );
+        drop(mem);
+    }
+
+    // Switch to offline TF-IDF dense provider (64d) and rebuild, then switch BACK to default
+    // HashNgramEmbeddingProvider (128d) and verify rebuild + diagnose succeed cleanly.
+    {
+        let tfidf_64: Arc<dyn EmbeddingProvider> =
+            Arc::new(LocalDenseEmbeddingProvider::offline_tfidf(64).expect("tfidf 64d"));
+        let mem_dense = MnemopiMemorySystem::open(&db_path)
+            .expect("reopen with dense provider")
+            .with_embedding_provider(tfidf_64);
+        let dense_rebuild = mem_dense
+            .rebuild_embeddings()
+            .await
+            .expect("rebuild symbol/emoji episodes to 64d dense provider");
+        assert!(dense_rebuild.dimension_changed);
+        assert!(dense_rebuild.episodes_reembedded >= symbol_inputs.len() * 2 + 2);
+        assert!(mem_dense.diagnose().expect("diagnose dense").healthy);
+        drop(mem_dense);
+    }
+
+    {
+        let mem_back =
+            MnemopiMemorySystem::open(&db_path).expect("reopen with default hash-ngram provider");
+        let back_rebuild = mem_back
+            .rebuild_embeddings()
+            .await
+            .expect("rebuild back to default hash-ngram must not poison on symbol/emoji rows");
+        assert!(back_rebuild.model_changed);
+        assert!(back_rebuild.dimension_changed);
+        assert!(back_rebuild.episodes_reembedded >= symbol_inputs.len() * 2 + 2);
+        assert!(
+            mem_back
+                .diagnose()
+                .expect("diagnose after switch back")
+                .healthy,
+            "database must be healthy after switching back to default hash-ngram"
+        );
+        drop(mem_back);
+    }
+
+    fs::remove_dir_all(&dir).expect("clean up symbol/emoji temp dir");
+}
+
+#[tokio::test]
+async fn queue_status_enforces_scope_isolation_when_project_scope_is_omitted() {
+    let dir = unique_temp_dir("queue-status-isolation");
+    let db_path = dir.join("mnemopi.sqlite");
+    let proj_alpha = project_scope("private-alpha-workspace");
+    let proj_beta = project_scope("private-beta-workspace");
+    let alpha_key = scope_key(&proj_alpha);
+    let beta_key = scope_key(&proj_beta);
+    let global_key = scope_key(&ExecutionContextScope::UserGlobal);
+
+    // Populate episodes under default 128d hash-ngram so switching to 64d TF-IDF makes them stale.
+    {
+        let mem_seed = MnemopiMemorySystem::open(&db_path).expect("open seed db");
+        mem_seed
+            .insert_episode_embedded(NewEpisodeInput::new(&alpha_key, "Alpha private episode A"))
+            .await
+            .expect("insert alpha A");
+        mem_seed
+            .insert_episode_embedded(NewEpisodeInput::new(&alpha_key, "Alpha private episode B"))
+            .await
+            .expect("insert alpha B");
+        mem_seed
+            .insert_episode_embedded(NewEpisodeInput::new(&beta_key, "Beta private episode"))
+            .await
+            .expect("insert beta");
+
+        let mut wm_alpha = WorkingMemoryInput::new(&alpha_key, "sess-a", "Alpha pending note");
+        wm_alpha.created_at_ms = Some(1_760_000_001_000);
+        mem_seed.retain_working(wm_alpha).expect("stage alpha wm");
+
+        let mut wm_beta = WorkingMemoryInput::new(&beta_key, "sess-b", "Beta pending note");
+        wm_beta.created_at_ms = Some(1_760_000_002_000);
+        mem_seed.retain_working(wm_beta).expect("stage beta wm");
+        drop(mem_seed);
+    }
+
+    {
+        let tfidf_64: Arc<dyn EmbeddingProvider> =
+            Arc::new(LocalDenseEmbeddingProvider::offline_tfidf(64).expect("tfidf 64d"));
+        let mem = MnemopiMemorySystem::open(&db_path)
+            .expect("reopen with 64d provider")
+            .with_embedding_provider(tfidf_64);
+
+        // When UserGlobal has zero pending items and zero stale episodes, (None, Global) must not
+        // leak private project keys, pending counts, timestamps, or stale episode counts.
+        let empty_global = mem
+            .queue_status(None, MemoryVisibilityScope::Global)
+            .expect("global queue_status without project_scope");
+        assert_eq!(empty_global.pending_working_items, 0);
+        assert!(
+            empty_global.pending_by_scope.is_empty(),
+            "global queue_status leaked private workspace keys: {:?}",
+            empty_global.pending_by_scope
+        );
+        assert_eq!(empty_global.oldest_pending_created_at_ms, None);
+        assert_eq!(empty_global.stale_embedding_episodes, 0);
+
+        // Now add one stale episode (direct insert uses 128d hash-ngram) and one newer pending
+        // working item to UserGlobal.
+        mem.insert_episode(NewEpisodeInput::new(&global_key, "Global stale episode"))
+            .expect("insert global stale episode");
+        let mut wm_global = WorkingMemoryInput::new(&global_key, "sess-g", "Global pending note");
+        wm_global.created_at_ms = Some(1_760_000_009_000);
+        mem.retain_working(wm_global).expect("stage global wm");
+
+        let global_status = mem
+            .queue_status(None, MemoryVisibilityScope::Global)
+            .expect("global queue_status with global item");
+        assert_eq!(global_status.pending_working_items, 1);
+        assert_eq!(global_status.pending_by_scope.len(), 1);
+        assert_eq!(global_status.pending_by_scope.get(&global_key), Some(&1));
+        assert!(!global_status.pending_by_scope.contains_key(&alpha_key));
+        assert!(!global_status.pending_by_scope.contains_key(&beta_key));
+        assert_eq!(
+            global_status.oldest_pending_created_at_ms,
+            Some(1_760_000_009_000)
+        );
+        assert_eq!(global_status.stale_embedding_episodes, 1);
+
+        // Same isolation invariant through MemoryMaintenanceOp::QueueStatus dispatcher.
+        let dispatched_global = mem
+            .run_maintenance(
+                MemoryMaintenanceOp::QueueStatus {
+                    project_scope: None,
+                    visibility: MemoryVisibilityScope::Global,
+                },
+                &CancelSignal::never(),
+            )
+            .await
+            .expect("dispatch global queue_status");
+        match dispatched_global {
+            MemoryMaintenanceResult::QueueStatus(report) => {
+                assert_eq!(report, global_status);
+            }
+            other => panic!("expected QueueStatus result, got {other:?}"),
+        }
+
+        // Omitting project_scope with Project visibility must fail closed with InvalidArgument.
+        let direct_proj_err = mem
+            .queue_status(None, MemoryVisibilityScope::Project)
+            .expect_err("queue_status(None, Project) must fail closed");
+        assert!(
+            matches!(direct_proj_err, MnemopiError::InvalidArgument(_)),
+            "expected InvalidArgument, got {direct_proj_err:?}"
+        );
+
+        let dispatched_proj_err = mem
+            .run_maintenance(
+                MemoryMaintenanceOp::QueueStatus {
+                    project_scope: None,
+                    visibility: MemoryVisibilityScope::Project,
+                },
+                &CancelSignal::never(),
+            )
+            .await
+            .expect_err("dispatched QueueStatus(None, Project) must fail closed");
+        assert!(
+            matches!(dispatched_proj_err, MnemopiError::InvalidArgument(_)),
+            "expected InvalidArgument from dispatcher, got {dispatched_proj_err:?}"
+        );
+
+        // Explicit unfiltered database-wide scan via (None, Combined) sees all scopes.
+        let all_scopes = mem
+            .queue_status(None, MemoryVisibilityScope::Combined)
+            .expect("explicit unfiltered combined queue_status");
+        assert_eq!(all_scopes.pending_working_items, 3);
+        assert_eq!(all_scopes.pending_by_scope.len(), 3);
+        assert_eq!(
+            all_scopes.oldest_pending_created_at_ms,
+            Some(1_760_000_001_000)
+        );
+        assert_eq!(all_scopes.stale_embedding_episodes, 4);
+
+        drop(mem);
+    }
+
+    fs::remove_dir_all(&dir).expect("clean up queue_status temp dir");
+}
+
+#[tokio::test]
+async fn unfiltered_queue_status_computes_oldest_pending_timestamp_beyond_scope_cap() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let extra_scopes = 5_usize;
+    let total_scopes = MAX_QUEUE_SCOPES + extra_scopes;
+
+    // Seed more distinct pending scopes than MAX_QUEUE_SCOPES so alphabetical truncation omits
+    // the trailing scope whose timestamp is strictly earlier than every earlier scope.
+    for idx in 0..total_scopes.saturating_sub(1) {
+        let mut item = WorkingMemoryInput::new(
+            format!("project:alpha_{idx:04}"),
+            "sess-cap",
+            format!("Pending item {idx}"),
+        );
+        item.created_at_ms = Some(2_000_000_000_000 + u64::try_from(idx).unwrap_or(0));
+        mem.retain_working(item).expect("stage capped scope item");
+    }
+
+    let oldest_beyond_cap_ms = 1_000_000_000_000_u64;
+    let mut oldest_item = WorkingMemoryInput::new(
+        "project:zzz_beyond_alphabetical_cap",
+        "sess-cap",
+        "Oldest pending item sorting past MAX_QUEUE_SCOPES",
+    );
+    oldest_item.created_at_ms = Some(oldest_beyond_cap_ms);
+    mem.retain_working(oldest_item)
+        .expect("stage oldest beyond-cap scope item");
+
+    let status = mem
+        .queue_status(None, MemoryVisibilityScope::Combined)
+        .expect("unfiltered queue_status across capped scopes");
+
+    assert_eq!(status.pending_by_scope.len(), MAX_QUEUE_SCOPES);
+    assert!(
+        !status
+            .pending_by_scope
+            .contains_key("project:zzz_beyond_alphabetical_cap"),
+        "scope breakdown must stay bounded to first MAX_QUEUE_SCOPES alphabetical scopes"
+    );
+    assert_eq!(status.pending_working_items, total_scopes);
+    assert_eq!(
+        status.oldest_pending_created_at_ms,
+        Some(oldest_beyond_cap_ms),
+        "oldest_pending_created_at_ms must reflect the full working_memory table, not only capped scopes"
+    );
 }
