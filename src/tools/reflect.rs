@@ -254,10 +254,6 @@ impl Tool for MemoryReflectTool {
                     .total_cmp(&lhs.1.score)
                     .then_with(|| lhs.1.episode.id.cmp(&rhs.1.episode.id))
             });
-            if episodes.len() > top_k {
-                lists_truncated = true;
-                episodes.truncate(top_k);
-            }
 
             let episode_scores: BTreeMap<&str, f64> = episodes
                 .iter()

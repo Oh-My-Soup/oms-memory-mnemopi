@@ -19,8 +19,8 @@ use super::{
         map_episode_row, now_unix_ms, u64_to_i64,
     },
     schema::{
-        configure_and_init_schema, harden_sqlite_db_files, prepare_private_sqlite_file,
-        truncate_wal,
+        configure_and_init_schema, harden_sqlite_db_files, merge_fts_index_tx,
+        prepare_private_sqlite_file, truncate_wal,
     },
     scope::scope_key,
 };
@@ -351,11 +351,7 @@ impl MnemopiStore {
                  SET erased_at_ms = MAX(scope_erasures.erased_at_ms, excluded.erased_at_ms)",
             params![skey, now_i64],
         )?;
-        // FTS5 only marks deleted entries. Merging the index removes their words.
-        tx.execute(
-            "INSERT INTO fts_episodes (fts_episodes) VALUES ('optimize')",
-            [],
-        )?;
+        merge_fts_index_tx(&tx)?;
 
         tx.commit()?;
         truncate_wal(&conn)

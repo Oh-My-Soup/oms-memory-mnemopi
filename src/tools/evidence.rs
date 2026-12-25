@@ -5,7 +5,7 @@
 //! (`lease_epoch`, `policy_epoch`, `capability_epoch`). After reading bounded bytes (`<= 1 MiB`),
 //! enforces plain UTF-8 text and rejects PEM/private-key material before computing SHA-256.
 
-use std::sync::Arc;
+use std::{slice, sync::Arc};
 
 use oms_contracts::{
     CapabilitySpec, ContentDigest, RelativeResourcePath, ResourceHandleId, ToolInvocation,
@@ -31,7 +31,7 @@ const MAX_READ_CHUNK_BYTES: usize = 512 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ValidatedEvidence {
     /// Normalized workspace-relative slash-separated path.
-    pub(crate) relative_path: RelativeResourcePath,
+    pub(crate) relative_path: String,
     /// Cryptographic SHA-256 digest of the regular file contents at retain time.
     pub(crate) digest: ContentDigest,
     /// Regular file size in bytes (`<= MAX_EVIDENCE_FILE_BYTES`).
@@ -105,7 +105,8 @@ fn select_granted_fs_read(
         else {
             continue;
         };
-        if !authorize_fs_read(granted_capabilities, root_handle, rel_path, 1) {
+        // This grant alone, because the limit below is its own.
+        if !authorize_fs_read(slice::from_ref(cap), root_handle, rel_path, 1) {
             continue;
         }
         let max_bytes = constraints
@@ -217,7 +218,7 @@ pub(crate) async fn read_and_hash_evidence_via_broker(
     let byte_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     let digest = ContentDigest::sha256_of(&bytes);
     Ok(ValidatedEvidence {
-        relative_path: rel_path.clone(),
+        relative_path: rel_path.as_str().to_owned(),
         digest,
         byte_size,
     })

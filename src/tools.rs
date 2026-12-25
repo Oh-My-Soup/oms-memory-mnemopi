@@ -418,19 +418,20 @@ pub(crate) fn normalize_tags(raw_tags: Option<Vec<String>>) -> Result<Vec<String
                 "tags must not contain empty strings".to_owned(),
             ));
         }
-        if trimmed.len() > retain::MAX_TAG_BYTES {
-            return Err(SdkError::InvalidArgument(format!(
-                "tag length {} exceeds maximum {} bytes",
-                trimmed.len(),
-                retain::MAX_TAG_BYTES
-            )));
-        }
         if trimmed.chars().any(char::is_control) {
             return Err(SdkError::InvalidArgument(
                 "tags must not contain control characters".to_owned(),
             ));
         }
+        // Some letters take more bytes in lowercase, and this is the form that is stored.
         let lowered = trimmed.to_lowercase();
+        if lowered.len() > retain::MAX_TAG_BYTES {
+            return Err(SdkError::InvalidArgument(format!(
+                "tag length {} exceeds maximum {} bytes",
+                lowered.len(),
+                retain::MAX_TAG_BYTES
+            )));
+        }
         if !normalized.contains(&lowered) {
             normalized.push(lowered);
         }

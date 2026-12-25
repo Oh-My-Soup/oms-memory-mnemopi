@@ -160,7 +160,7 @@ fn detach_episodes_tx(
         rows.collect::<Result<Vec<_>, _>>()?
     };
 
-    let mut deleted_beliefs: Vec<(String, String, String)> = Vec::new();
+    let mut emptied_slots: BTreeSet<(String, String)> = BTreeSet::new();
 
     for row in affected {
         let supporting = parse_supporting_episodes(&row.belief_id, &row.supporting_json)?;
@@ -192,11 +192,8 @@ fn detach_episodes_tx(
         } else {
             match mode {
                 EpisodeRemovalMode::DeleteIfEmpty => {
-                    tx.execute(
-                        "DELETE FROM belief_ledger WHERE belief_id = ?1",
-                        params![row.belief_id],
-                    )?;
-                    deleted_beliefs.push((row.scope_key, row.claim_key, row.belief_id));
+                    delete_belief_tx(tx, &row)?;
+                    emptied_slots.insert((row.scope_key, row.claim_key));
                 }
                 EpisodeRemovalMode::SupersedeActiveIfEmpty => {
                     let status = BeliefStatus::parse(&row.status_str)?;
@@ -220,21 +217,44 @@ fn detach_episodes_tx(
         }
     }
 
-    for (skey, claim_key, deleted_belief_id) in deleted_beliefs {
-        reactivate_replaced_belief_if_slot_empty_tx(tx, &skey, &claim_key, &deleted_belief_id)?;
+    // Only after all deletions, because a belief that takes the place of a deleted one can be
+    // deleted by the same call.
+    for (skey, claim_key) in emptied_slots {
+        reactivate_replaced_belief_if_slot_empty_tx(tx, &skey, &claim_key)?;
     }
 
     Ok(())
 }
 
-/// If `(scope_key, claim_key)` currently has no `Active` belief after `deleted_belief_id` was
-/// removed, restore the single most recent replaced belief (`superseded_by = deleted_belief_id`)
-/// that still has at least one live (non-forgotten, non-invalidated) supporting episode.
+/// Delete a belief. The beliefs that it replaced now count as replaced by its own successor.
+///
+/// Without a successor they keep the ID of the deleted belief, by which
+/// [`reactivate_replaced_belief_if_slot_empty_tx`] recognizes them.
+fn delete_belief_tx(tx: &Transaction<'_>, row: &AffectedBeliefRow) -> Result<(), MnemopiError> {
+    let successor: Option<String> = tx.query_row(
+        "DELETE FROM belief_ledger WHERE belief_id = ?1 RETURNING superseded_by",
+        params![row.belief_id],
+        |deleted| deleted.get(0),
+    )?;
+    let Some(successor) = successor else {
+        return Ok(());
+    };
+
+    tx.execute(
+        "UPDATE belief_ledger SET superseded_by = ?1
+         WHERE scope_key = ?2 AND claim_key = ?3 AND superseded_by = ?4",
+        params![successor, row.scope_key, row.claim_key, row.belief_id],
+    )?;
+    Ok(())
+}
+
+/// If `(scope_key, claim_key)` has no `Active` belief, restore the most recent one whose
+/// replacement was deleted and that still has at least one live (non-forgotten, non-invalidated)
+/// supporting episode, which can belong to another scope.
 fn reactivate_replaced_belief_if_slot_empty_tx(
     tx: &Transaction<'_>,
     scope_key: &str,
     claim_key: &str,
-    deleted_belief_id: &str,
 ) -> Result<(), MnemopiError> {
     let has_active: bool = tx.query_row(
         "SELECT EXISTS(
@@ -254,7 +274,10 @@ fn reactivate_replaced_belief_if_slot_empty_tx(
              FROM belief_ledger b
              WHERE b.scope_key = ?1
                AND b.claim_key = ?2
-               AND b.superseded_by = ?3
+               AND b.superseded_by IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM belief_ledger newer WHERE newer.belief_id = b.superseded_by
+               )
                AND (
                    EXISTS (
                        SELECT 1 FROM episodic_memory e
@@ -277,7 +300,7 @@ fn reactivate_replaced_belief_if_slot_empty_tx(
              ORDER BY b.created_at_ms DESC, b.belief_id DESC
              LIMIT 1",
         )?;
-        let mut rows = stmt.query(params![scope_key, claim_key, deleted_belief_id])?;
+        let mut rows = stmt.query(params![scope_key, claim_key])?;
         match rows.next()? {
             Some(row) => Some(row.get::<_, String>(0)?),
             None => None,

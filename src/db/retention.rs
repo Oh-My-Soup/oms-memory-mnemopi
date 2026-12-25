@@ -385,7 +385,9 @@ fn remove_retained_tx(tx: &Transaction<'_>, keys: &[String]) -> Result<(), Mnemo
             "DELETE FROM contribution_blobs
              WHERE scope_key = ?1
                AND blob_ref IN (SELECT value FROM json_each(?2))
-               AND blob_ref NOT IN (SELECT blob_ref FROM episodic_memory WHERE scope_key = ?1)",
+               AND blob_ref NOT IN (
+                   SELECT blob_ref FROM episodic_memory WHERE scope_key = ?1 AND forgotten = 0
+               )",
             params![skey, serde_json::to_string(&blob_refs)?],
         )?;
     }

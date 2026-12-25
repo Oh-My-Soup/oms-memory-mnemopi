@@ -26,6 +26,7 @@ pub(crate) use rows::{
     get_episode_conn, i64_to_u64, insert_episode_tx, insert_fact_conn, insert_triple_conn,
     map_episode_row, sanitize_finite_f64, u64_to_i64,
 };
+pub(crate) use schema::{merge_fts_index_tx, truncate_wal};
 pub(crate) use scope::{region_from_db, region_to_db};
 pub use scope::{sanitize_memory_placement, scope_key};
 pub use store::MnemopiStore;

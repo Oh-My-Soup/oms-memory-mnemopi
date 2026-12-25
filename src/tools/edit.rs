@@ -29,7 +29,10 @@ use crate::{
         EpisodeContentUpdate, EpisodeUpdate, forget_episode_tx, invalidate_episode_tx,
         replace_episode_explicit_belief_tx, strip_stale_content_metadata, update_episode_tx,
     },
-    db::{EXCHANGE_TIER, MnemopiError, MnemopiStore, get_episode_conn, now_unix_ms, scope_key},
+    db::{
+        EXCHANGE_TIER, MnemopiError, MnemopiStore, get_episode_conn, now_unix_ms, scope_key,
+        truncate_wal,
+    },
 };
 
 /// Canonical tool identifier advertised by [`MemoryEditTool`].
@@ -326,7 +329,7 @@ impl Tool for MemoryEditTool {
                     "op": {
                         "type": "string",
                         "enum": ["update", "forget", "invalidate"],
-                        "description": "Operation: `update` (replace content and/or importance), `forget` (permanently hide and purge indexes), or `invalidate` (softly supersede and supersede derived beliefs)."
+                        "description": "Operation: `update` (replace content and/or importance), `forget` (permanently delete the content and everything derived from it), or `invalidate` (softly supersede and supersede derived beliefs)."
                     },
                     "id": {
                         "type": "string",
@@ -602,6 +605,9 @@ impl Tool for MemoryEditTool {
             tx.commit()
                 .map_err(MnemopiError::from)
                 .map_err(SdkError::from)?;
+            if action == MemoryAuditAction::Forget {
+                truncate_wal(&conn).map_err(SdkError::from)?;
+            }
 
             let updated = get_episode_conn(&conn, entry_id.as_str()).map_err(SdkError::from)?;
             let uri = entry_id.memory_uri();

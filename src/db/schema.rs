@@ -93,12 +93,21 @@ fn add_retained_text_column(conn: &Connection) -> Result<(), MnemopiError> {
     Ok(())
 }
 
+/// Merge the full-text index. FTS5 only marks deleted entries, and this removes their words.
+pub(crate) fn merge_fts_index_tx(tx: &Transaction<'_>) -> Result<(), MnemopiError> {
+    tx.execute(
+        "INSERT INTO fts_episodes (fts_episodes) VALUES ('optimize')",
+        [],
+    )?;
+    Ok(())
+}
+
 /// Write the whole WAL back and empty it, so that deleted content is not left in it.
-pub(super) fn truncate_wal(conn: &Connection) -> Result<(), MnemopiError> {
+pub(crate) fn truncate_wal(conn: &Connection) -> Result<(), MnemopiError> {
     let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| row.get(0))?;
     if busy != 0 {
         return Err(MnemopiError::Internal(
-            "the memory was deleted, but another process is reading the database, so old bytes can remain in its write-ahead log; delete the scope again".to_owned(),
+            "the memory was deleted, but another process is reading the database, so old bytes can remain in its write-ahead log until every process has closed it".to_owned(),
         ));
     }
     Ok(())

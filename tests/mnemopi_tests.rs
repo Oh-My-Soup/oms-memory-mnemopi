@@ -2,7 +2,7 @@
 
 #![allow(clippy::let_underscore_must_use, reason = "test code")]
 
-use std::{sync::Barrier, thread};
+use std::{path::Path, sync::Barrier, thread};
 
 use oms_contracts::{
     BlobRef, BranchId, CanonicalMessage, ContentBlock, ContentDigest, ExecutionContextScope,
@@ -10,7 +10,7 @@ use oms_contracts::{
     RetentionRecord, RetentionStatus, SessionId, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_memory_mnemopi::{
-    BeliefAuthority, BeliefObservation, BeliefStatus, EpisodeBeliefStatus, MemoryEditOp,
+    BeliefAuthority, BeliefObservation, BeliefStatus, Episode, EpisodeBeliefStatus, MemoryEditOp,
     MnemopiError, MnemopiMemorySystem, NewEpisodeInput, PolyphonicVoice, RecallOptions, VoiceHit,
     WILSON_Z_95, WorkingMemoryInput, combine_voices_rrf, conservative_reward_score_bp,
     extract_relations_from_text, jaccard_similarity, mmr_rerank, scope_key, wilson_lower_bound,
@@ -2529,5 +2529,255 @@ fn quoted_whitespace_in_working_memory_does_not_poison_consolidation() {
         hits.iter()
             .any(|hit| hit.episode.content == "Gateway depends on Redis"),
         "later working memory item must be consolidated and recallable; got {hits:?}"
+    );
+}
+
+fn assert_no_file_contains(dir: &Path, word: &str) {
+    for entry in std::fs::read_dir(dir).expect("list files") {
+        let path = entry.expect("read entry").path();
+        let bytes = std::fs::read(&path).expect("read file");
+        assert!(
+            !bytes
+                .windows(word.len())
+                .any(|window| window == word.as_bytes()),
+            "{} still has the deleted word",
+            path.display()
+        );
+    }
+}
+
+fn forget(mem: &MnemopiMemorySystem, episode_id: &str) -> Episode {
+    mem.edit_memory(MemoryEditOp::Forget {
+        episode_id: episode_id.to_owned(),
+    })
+    .expect("forget memory")
+    .episode
+    .expect("a forgotten memory leaves an entry")
+}
+
+/// Forgetting leaves no word of a memory in any file. The empty entry that stays keeps the memory
+/// from being stored again under its ID.
+#[test]
+fn forgetting_a_memory_leaves_only_an_empty_entry() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "oms-mnemopi-forget-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let db_path = tmp_dir.join("mnemopi.sqlite");
+    let text = "vault_code is xyzzysecretword";
+    let project = test_scope("forgotten-text");
+    let skey = scope_key(&project);
+
+    let mem = MnemopiMemorySystem::open(&db_path).expect("open mnemopi");
+    let mut item = WorkingMemoryInput::new(&skey, "sess-1", text);
+    item.metadata = serde_json::json!({
+        "context": "The user read xyzzysecretword aloud",
+        "session_id": 1,
+    });
+    mem.retain_working(item).expect("retain working memory");
+    let id = mem
+        .consolidate(&project)
+        .expect("consolidate")
+        .promoted_episode_ids
+        .remove(0);
+    mem.record_reward(&skey, &id, true, None)
+        .expect("record reward");
+    let stored = mem
+        .get_episode(&id)
+        .expect("read memory")
+        .expect("memory exists");
+
+    let entry = forget(&mem, &id);
+    assert!(entry.forgotten);
+    assert_eq!(entry.content, "");
+    assert_eq!(entry.embedding, Vec::<f32>::new());
+    assert_eq!(entry.binary_vec, Vec::<u8>::new());
+    assert_eq!(entry.metadata, serde_json::json!({ "session_id": 1 }));
+    assert!(matches!(
+        mem.load_contribution_bytes(&stored.blob_ref),
+        Err(MnemopiError::NotFound(_))
+    ));
+    assert_eq!(mem.get_reward(&id).expect("read reward"), None);
+    assert_no_file_contains(&tmp_dir, "xyzzysecretword");
+    drop(mem);
+
+    let mem = MnemopiMemorySystem::open(&db_path).expect("open mnemopi again");
+    let report = mem.consolidate(&project).expect("consolidate again");
+    assert_eq!(report.promoted_episode_ids, Vec::<String>::new());
+    let mut same_id = NewEpisodeInput::new(&skey, text);
+    same_id.id = Some(id);
+    mem.insert_episode(same_id)
+        .expect_err("a forgotten memory must not come back under its ID");
+
+    drop(mem);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// The runtime can deliver an exchange again after the user forgot it.
+#[tokio::test]
+async fn a_forgotten_exchange_does_not_come_back() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let project = test_scope("forgotten-exchange");
+    let payload = message_payload(MessageRole::User, "The zeppelin lands in Bremen");
+    retain(&mem, 1, 1, &payload, &project)
+        .await
+        .expect("retain exchange");
+    forget(&mem, "ep_ret:1:1:1:mnemopi");
+
+    retain(&mem, 1, 1, &payload, &project)
+        .await
+        .expect("retain the same exchange again");
+    assert_eq!(
+        recalled_texts(&mem, 2, "zeppelin", &project).await,
+        Vec::<String>::new()
+    );
+
+    mem.delete_scope(&ExecutionContextScope::Session {
+        session_id: SessionId::new(1),
+        branch_id: BranchId::new(1),
+    })
+    .await
+    .expect("delete session");
+    let counts = mem.scope_counts(&project).expect("count rows");
+    assert_eq!((counts.episodic_memory, counts.contribution_blobs), (0, 0));
+}
+
+/// Memories of a scope with the same text share one blob. It stays for the last one that was not
+/// forgotten. Older builds left the reference to it in a forgotten row.
+#[test]
+fn a_forgotten_memory_does_not_keep_a_shared_text() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let project = test_scope("shared-text");
+    let store = |text: &str| {
+        mem.insert_episode(NewEpisodeInput::new(scope_key(&project), text))
+            .expect("store memory")
+    };
+    let has_text = |episode: &Episode| mem.load_contribution_bytes(&episode.blob_ref).is_ok();
+
+    let first = store("Deploy on Fridays");
+    let second = store("Deploy on Fridays");
+    forget(&mem, &first.id);
+    assert!(has_text(&second), "the second memory still has this text");
+    forget(&mem, &second.id);
+    assert!(!has_text(&second));
+
+    let hidden = store("Deploy on Mondays");
+    let updated = store("Deploy on Mondays");
+    mem.store()
+        .lock()
+        .expect("lock sqlite")
+        .execute(
+            "UPDATE episodic_memory SET forgotten = 1 WHERE id = ?1",
+            [&hidden.id],
+        )
+        .expect("forget as an older build did");
+    mem.edit_memory(MemoryEditOp::Update {
+        episode_id: updated.id.clone(),
+        new_content: "Deploy on Tuesdays".to_owned(),
+        new_embedding: None,
+    })
+    .expect("update memory");
+    assert!(!has_text(&updated));
+}
+
+fn active_stances(mem: &MnemopiMemorySystem, skey: &str) -> Vec<String> {
+    mem.list_beliefs(skey)
+        .expect("list beliefs")
+        .into_iter()
+        .filter(|belief| belief.status == BeliefStatus::Active)
+        .map(|belief| belief.stance)
+        .collect()
+}
+
+/// The first of three beliefs was replaced by the second one, which is forgotten while the third is
+/// active. The first is the only one left when the third is forgotten too.
+#[test]
+fn forgetting_the_middle_of_a_belief_chain_keeps_the_rest_connected() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let skey = scope_key(&test_scope("belief-chain-middle"));
+    let mut observed = Vec::new();
+    for engine in ["mysql", "postgresql", "sqlite"] {
+        let episode = mem
+            .insert_episode(NewEpisodeInput::new(&skey, format!("We run {engine}")))
+            .expect("store memory");
+        let belief = mem
+            .observe_belief(BeliefObservation::new(
+                &skey,
+                "db:engine",
+                engine,
+                &episode.id,
+            ))
+            .expect("observe belief")
+            .belief;
+        observed.push((episode.id, belief.belief_id));
+    }
+
+    forget(&mem, &observed[1].0);
+    let beliefs = mem.list_beliefs(&skey).expect("list beliefs");
+    let first = beliefs
+        .iter()
+        .find(|belief| belief.stance == "mysql")
+        .expect("the first belief stays");
+    assert_eq!(first.superseded_by.as_deref(), Some(observed[2].1.as_str()));
+    assert_eq!(active_stances(&mem, &skey), ["sqlite"]);
+
+    forget(&mem, &observed[2].0);
+    assert_eq!(active_stances(&mem, &skey), ["mysql"]);
+}
+
+/// A deleted session held the second and the fourth of four beliefs. The third takes the place of
+/// the fourth, and not the first, which is older.
+#[tokio::test]
+async fn deleting_several_beliefs_restores_the_newest_one_left() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let project = test_scope("belief-chain-batch");
+    let skey = scope_key(&project);
+    let engines = [(2, "mysql"), (1, "postgresql"), (2, "sqlite"), (1, "redis")];
+    for (entry_id, (session, engine)) in (1_u64..).zip(engines) {
+        let payload = message_payload(MessageRole::User, &format!("We run {engine}"));
+        retain(&mem, session, entry_id, &payload, &project)
+            .await
+            .expect("retain exchange");
+        mem.observe_belief(BeliefObservation::new(
+            &skey,
+            "db:engine",
+            engine,
+            format!("ep_ret:{session}:1:{entry_id}:mnemopi"),
+        ))
+        .expect("observe belief");
+    }
+
+    mem.delete_scope(&ExecutionContextScope::Session {
+        session_id: SessionId::new(1),
+        branch_id: BranchId::new(1),
+    })
+    .await
+    .expect("delete session");
+    assert_eq!(active_stances(&mem, &skey), ["sqlite"]);
+
+    forget(&mem, "ep_ret:2:1:3:mnemopi");
+    assert_eq!(active_stances(&mem, &skey), ["mysql"]);
+}
+
+/// A new embedding does not change what a prompt gets for the memory, which names its origin here.
+#[tokio::test]
+async fn updating_only_the_embedding_keeps_the_recalled_text() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let project = test_scope("embedding-only");
+    let text = "The zeppelin lands in Bremen";
+    let payload = message_payload(MessageRole::User, text);
+    retain(&mem, 1, 1, &payload, &project)
+        .await
+        .expect("retain exchange");
+
+    mem.edit_memory(MemoryEditOp::Update {
+        episode_id: "ep_ret:1:1:1:mnemopi".to_owned(),
+        new_content: text.to_owned(),
+        new_embedding: Some(vec![0.0, 1.0]),
+    })
+    .expect("update embedding");
+    assert_eq!(
+        recalled_texts(&mem, 2, "zeppelin", &project).await,
+        [format!("The user said in an earlier session:\n{text}")]
     );
 }
