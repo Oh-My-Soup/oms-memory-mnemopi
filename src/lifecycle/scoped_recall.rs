@@ -17,7 +17,8 @@ use crate::{
     },
     embeddings::{HybridRecallHit, HybridRerankConfig, hybrid_dense_lexical_recall},
     recall::{
-        POLYPHONIC_RRF_K, RecallHit, mmr_rerank, polyphonic_recall_candidates, record_access,
+        Exchanges, POLYPHONIC_RRF_K, RecallFilter, RecallHit, mmr_rerank,
+        polyphonic_recall_candidates, record_access,
     },
 };
 
@@ -114,10 +115,10 @@ impl MnemopiMemorySystem {
         let targets = visibility.resolve_read_targets(project_scope);
         let query_owned = query.to_owned();
         let opts = options.clone();
-        let max_exchanges = if opts.include_exchanges {
-            usize::MAX
+        let exchanges = if opts.include_exchanges {
+            Exchanges::All
         } else {
-            0
+            Exchanges::None
         };
 
         tokio::task::spawn_blocking(move || {
@@ -142,7 +143,8 @@ impl MnemopiMemorySystem {
                         skey,
                         &query_owned,
                         &recall_opts,
-                        max_exchanges,
+                        exchanges,
+                        &RecallFilter::default(),
                     )?;
 
                     if let Some(ref hybrid_cfg) = opts.hybrid_rerank {

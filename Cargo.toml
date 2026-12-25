@@ -10,7 +10,6 @@ description = "Local SQLite memory backend for OMS with full-text, vector, graph
 [dependencies]
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
 oms-mnemopi-kernel = { path = "../oms-engine/crates/oms-mnemopi-kernel" }
-oms-platform-fs-safe = { path = "../oms-platform/crates/oms-platform-fs-safe" }
 oms-platform-user = { path = "../oms-platform/crates/oms-platform-user" }
 oms-provider-support = { path = "../oms-contracts/crates/oms-provider-support" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }

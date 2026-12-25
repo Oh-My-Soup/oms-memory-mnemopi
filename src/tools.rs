@@ -8,44 +8,112 @@ mod recall;
 mod reflect;
 mod retain;
 
-use std::{fmt, path::PathBuf, sync::Arc};
+use std::{fmt, str::FromStr, sync::Arc};
 
 use oms_contracts::{ConflictFootprint, ExecutionContextScope, ResourceHandleId};
 use oms_sdk::{SdkError, Tool};
 use serde::{Deserialize, Deserializer, Serialize};
 
+pub(crate) use self::retain::MAX_CONTENT_BYTES;
 pub use self::{
-    edit::{MAX_AUDIT_TRAIL_ENTRIES, MEMORY_EDIT_TOOL_ID, MemoryAuditEntry, MemoryEditTool},
-    evidence::{MAX_EVIDENCE_FILE_BYTES, MAX_EVIDENCE_PATH_BYTES, ValidatedEvidence},
-    recall::{DEFAULT_RECALL_TOP_K, MAX_RECALL_TOP_K, MEMORY_RECALL_TOOL_ID, MemoryRecallTool},
-    reflect::{
-        DEFAULT_REFLECT_TOP_K, MAX_REFLECT_BELIEFS, MAX_REFLECT_TOP_K, MAX_REFLECT_TRIPLES,
-        MEMORY_REFLECT_TOOL_ID, MemoryReflectTool,
-    },
-    retain::{
-        DEFAULT_RETAIN_IMPORTANCE, MAX_CONTENT_BYTES, MAX_CONTEXT_BYTES, MAX_EXTRACTED_RELATIONS,
-        MAX_TAG_BYTES, MAX_TAGS, MEMORY_RETAIN_TOOL_ID, MemoryRetainTool,
-    },
+    edit::{MEMORY_EDIT_TOOL_ID, MemoryAuditAction, MemoryAuditEntry, MemoryEditTool},
+    recall::{MEMORY_RECALL_TOOL_ID, MemoryRecallTool},
+    reflect::{MEMORY_REFLECT_TOOL_ID, MemoryReflectTool},
+    retain::{MEMORY_RETAIN_TOOL_ID, MemoryRetainTool},
 };
-use crate::db::{MnemopiError, MnemopiStore, scope_key};
+use crate::{
+    db::{MnemopiError, MnemopiStore, scope_key},
+    uri::MemoryUri,
+};
 
-/// Maximum byte length of a validated [`MemoryEntryId`].
-pub const MAX_MEMORY_ENTRY_ID_LEN: usize = 256;
+/// Host-supplied secret redaction callback applied to model-supplied text before it is persisted
+/// in SQLite (`CS-55`).
+pub type MemoryRedactor = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
+/// Maximum byte length of a validated [`EpisodeId`].
+pub(crate) const MAX_EPISODE_ID_LEN: usize = 256;
 
 /// Maximum query string length in bytes accepted by memory tools and `memory://search`.
-pub const MAX_MEMORY_QUERY_BYTES: usize = 2048;
+pub(crate) const MAX_MEMORY_QUERY_BYTES: usize = 2048;
 
 /// Maximum rendered text output length in bytes returned by memory tools (64 KiB).
-pub const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 
-/// Maximum per-entry preview length in bytes inside multi-entry recall summaries.
-pub const MAX_PREVIEW_BYTES: usize = 1024;
+/// Maximum per-entry preview length in bytes inside multi-entry recall and URI summaries.
+pub(crate) const MAX_PREVIEW_BYTES: usize = 1024;
 
 /// Default placeholder workspace root handle advertised in static tool capabilities.
-pub const WORKSPACE_ROOT_HANDLE: &str = "workspace-root";
+pub(crate) const WORKSPACE_ROOT_HANDLE: &str = "workspace-root";
 
 /// Logical conflict-footprint resource handle representing the Mnemopi SQLite store.
-pub const MEMORY_STORE_HANDLE: &str = "mnemopi-memory";
+pub(crate) const MEMORY_STORE_HANDLE: &str = "mnemopi-memory";
+
+/// Attribution prefix prepended to prompt contribution blobs created via `memory_retain` or
+/// updated via `memory_edit`, matching retained exchange provenance framing.
+pub(crate) fn assistant_noted_text(content: &str) -> String {
+    format!("The assistant noted in an earlier session:\n{content}")
+}
+
+/// Concrete project/global scope binding for Mnemopi tools and `memory://` URI readers (`CS-83`).
+///
+/// When `project` is `None` (for example in a session started outside a workspace such as
+/// `$HOME`), project-scoped requests fail closed (`CS-34`) instead of silently falling back to
+/// `UserGlobal`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryToolScopes {
+    project: Option<ExecutionContextScope>,
+}
+
+impl MemoryToolScopes {
+    /// Construct a scope binding with no active project (only `UserGlobal` is available).
+    pub const fn global_only() -> Self {
+        Self { project: None }
+    }
+
+    /// Construct a scope binding from a runtime [`ExecutionContextScope`], treating
+    /// [`ExecutionContextScope::UserGlobal`] as having no active project.
+    pub fn from_context_scope(scope: ExecutionContextScope) -> Self {
+        if scope == ExecutionContextScope::UserGlobal {
+            Self { project: None }
+        } else {
+            Self {
+                project: Some(scope),
+            }
+        }
+    }
+
+    /// Construct a scope binding with an explicit non-global project scope.
+    pub fn with_project(project: ExecutionContextScope) -> Result<Self, MnemopiError> {
+        if project == ExecutionContextScope::UserGlobal {
+            return Err(MnemopiError::InvalidArgument(
+                "project scope must not be ExecutionContextScope::UserGlobal".to_owned(),
+            ));
+        }
+        Ok(Self {
+            project: Some(project),
+        })
+    }
+
+    /// Borrow the active project scope, if one exists.
+    pub fn project_scope(&self) -> Option<&ExecutionContextScope> {
+        self.project.as_ref()
+    }
+
+    /// Returns `true` when an active non-global project scope is bound.
+    pub fn has_project(&self) -> bool {
+        self.project.is_some()
+    }
+
+    /// Returns `true` iff `episode_scope_key` belongs to the active project scope or `UserGlobal`.
+    pub(crate) fn is_accessible(&self, episode_scope_key: &str) -> bool {
+        let global_key = scope_key(&ExecutionContextScope::UserGlobal);
+        episode_scope_key == global_key
+            || self
+                .project
+                .as_ref()
+                .is_some_and(|project_scope| scope_key(project_scope) == episode_scope_key)
+    }
+}
 
 /// Target storage scope for mutating memory operations (`project` or `global`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -67,22 +135,34 @@ impl MemoryScope {
         }
     }
 
-    /// Resolve this logical scope into its concrete [`ExecutionContextScope`].
-    pub fn resolve_context_scope(
-        self,
-        default_scope: &ExecutionContextScope,
-    ) -> ExecutionContextScope {
+    /// Resolve this logical scope into its canonical SQLite `scope_key`, failing closed if
+    /// [`Self::Project`] is requested when no project scope is active (`CS-34`).
+    pub fn resolve_scope_key(self, scopes: &MemoryToolScopes) -> Result<String, MnemopiError> {
         match self {
-            Self::Project => default_scope.clone(),
-            Self::Global => ExecutionContextScope::UserGlobal,
+            Self::Project => scopes
+                .project_scope()
+                .map(scope_key)
+                .ok_or_else(|| {
+                    MnemopiError::InvalidArgument(
+                        "scope `project` is unavailable because no project workspace is active; use `global` instead"
+                            .to_owned(),
+                    )
+                }),
+            Self::Global => Ok(scope_key(&ExecutionContextScope::UserGlobal)),
         }
     }
+}
 
-    /// Resolve this logical scope into its canonical SQLite `scope_key`.
-    pub fn resolve_scope_key(self, default_scope: &ExecutionContextScope) -> String {
-        match self {
-            Self::Project => scope_key(default_scope),
-            Self::Global => scope_key(&ExecutionContextScope::UserGlobal),
+impl FromStr for MemoryScope {
+    type Err = MnemopiError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "project" => Ok(Self::Project),
+            "global" => Ok(Self::Global),
+            other => Err(MnemopiError::InvalidArgument(format!(
+                "unsupported memory scope `{other}`; expected `project` or `global`"
+            ))),
         }
     }
 }
@@ -101,7 +181,7 @@ pub enum MemoryScopeFilter {
     Project,
     /// Query only the user-global scope.
     Global,
-    /// Query both the active project scope and the user-global scope (deduplicated).
+    /// Query both the active project scope (if present) and the user-global scope.
     #[default]
     Both,
 }
@@ -116,26 +196,41 @@ impl MemoryScopeFilter {
         }
     }
 
-    /// Expand this filter into deduplicated `(MemoryScope, scope_key)` pairs.
+    /// Expand this filter into concrete `(MemoryScope, scope_key)` targets, failing closed if
+    /// [`Self::Project`] is requested when no project scope is active (`CS-34`).
     pub(crate) fn resolve_scope_targets(
         self,
-        default_scope: &ExecutionContextScope,
-    ) -> Vec<(MemoryScope, String)> {
-        let project_key = scope_key(default_scope);
+        scopes: &MemoryToolScopes,
+    ) -> Result<Vec<(MemoryScope, String)>, MnemopiError> {
         let global_key = scope_key(&ExecutionContextScope::UserGlobal);
         match self {
-            Self::Project => vec![(MemoryScope::Project, project_key)],
-            Self::Global => vec![(MemoryScope::Global, global_key)],
-            Self::Both => {
-                if project_key == global_key {
-                    vec![(MemoryScope::Global, global_key)]
-                } else {
-                    vec![
-                        (MemoryScope::Project, project_key),
-                        (MemoryScope::Global, global_key),
-                    ]
-                }
+            Self::Project => {
+                let project_key = MemoryScope::Project.resolve_scope_key(scopes)?;
+                Ok(vec![(MemoryScope::Project, project_key)])
             }
+            Self::Global => Ok(vec![(MemoryScope::Global, global_key)]),
+            Self::Both => match scopes.project_scope() {
+                Some(project_scope) => Ok(vec![
+                    (MemoryScope::Project, scope_key(project_scope)),
+                    (MemoryScope::Global, global_key),
+                ]),
+                None => Ok(vec![(MemoryScope::Global, global_key)]),
+            },
+        }
+    }
+}
+
+impl FromStr for MemoryScopeFilter {
+    type Err = MnemopiError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "project" => Ok(Self::Project),
+            "global" => Ok(Self::Global),
+            "both" => Ok(Self::Both),
+            other => Err(MnemopiError::InvalidArgument(format!(
+                "unsupported search scope `{other}`; expected `project`, `global`, or `both`"
+            ))),
         }
     }
 }
@@ -146,33 +241,33 @@ impl fmt::Display for MemoryScopeFilter {
     }
 }
 
-/// Validated typed identifier for a Mnemopi memory entry (e.g. `ep_...`).
+/// Validated typed identifier for a Mnemopi memory episode (e.g. `ep_...`).
 ///
 /// Rejects empty strings, oversized IDs (`> 256` bytes), whitespace, control characters,
 /// path separators (`/`, `\`), parent traversal (`..`), and characters outside
 /// `[A-Za-z0-9._:-]`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
-pub struct MemoryEntryId(String);
+pub struct EpisodeId(String);
 
-impl MemoryEntryId {
-    /// Validate and construct a typed [`MemoryEntryId`].
+impl EpisodeId {
+    /// Validate and construct a typed [`EpisodeId`].
     pub fn new(raw: impl Into<String>) -> Result<Self, MnemopiError> {
         let id = raw.into();
         if id.is_empty() {
             return Err(MnemopiError::InvalidArgument(
-                "memory entry id must not be empty".to_owned(),
+                "episode id must not be empty".to_owned(),
             ));
         }
-        if id.len() > MAX_MEMORY_ENTRY_ID_LEN {
+        if id.len() > MAX_EPISODE_ID_LEN {
             return Err(MnemopiError::InvalidArgument(format!(
-                "memory entry id length {} exceeds maximum {MAX_MEMORY_ENTRY_ID_LEN}",
+                "episode id length {} exceeds maximum {MAX_EPISODE_ID_LEN}",
                 id.len()
             )));
         }
         if id.contains("..") {
             return Err(MnemopiError::InvalidArgument(
-                "memory entry id must not contain `..`".to_owned(),
+                "episode id must not contain `..`".to_owned(),
             ));
         }
         if !id
@@ -180,24 +275,24 @@ impl MemoryEntryId {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'))
         {
             return Err(MnemopiError::InvalidArgument(
-                "memory entry id must contain only ASCII [A-Za-z0-9._:-]".to_owned(),
+                "episode id must contain only ASCII [A-Za-z0-9._:-]".to_owned(),
             ));
         }
         Ok(Self(id))
     }
 
-    /// Borrow the validated entry identifier string.
+    /// Borrow the validated episode identifier string.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
-    /// Canonical internal `memory://entry/<id>` URI for this entry.
-    pub fn memory_uri(&self) -> String {
-        format!("memory://entry/{}", self.0)
+    /// Canonical internal [`MemoryUri::Entry`] address (`memory://entry/<id>`).
+    pub fn memory_uri(&self) -> MemoryUri {
+        MemoryUri::Entry { id: self.clone() }
     }
 }
 
-impl<'de> Deserialize<'de> for MemoryEntryId {
+impl<'de> Deserialize<'de> for EpisodeId {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
@@ -207,7 +302,7 @@ impl<'de> Deserialize<'de> for MemoryEntryId {
     }
 }
 
-impl fmt::Display for MemoryEntryId {
+impl fmt::Display for EpisodeId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
     }
@@ -218,19 +313,18 @@ impl fmt::Display for MemoryEntryId {
 /// registration in `oms-next`.
 pub fn mnemopi_tools(
     store: MnemopiStore,
-    workspace_root: impl Into<PathBuf>,
-    default_scope: ExecutionContextScope,
+    scopes: MemoryToolScopes,
+    redactor: MemoryRedactor,
 ) -> Vec<Arc<dyn Tool>> {
-    let workspace_root = workspace_root.into();
     vec![
-        Arc::new(MemoryRecallTool::new(store.clone(), default_scope.clone())),
+        Arc::new(MemoryRecallTool::new(store.clone(), scopes.clone())),
         Arc::new(MemoryRetainTool::new(
             store.clone(),
-            workspace_root,
-            default_scope.clone(),
+            scopes.clone(),
+            Arc::clone(&redactor),
         )),
-        Arc::new(MemoryReflectTool::new(store.clone(), default_scope.clone())),
-        Arc::new(MemoryEditTool::new(store, default_scope)),
+        Arc::new(MemoryReflectTool::new(store.clone(), scopes.clone())),
+        Arc::new(MemoryEditTool::new(store, scopes, redactor)),
     ]
 }
 
@@ -279,15 +373,50 @@ pub(crate) fn memory_edit_footprint() -> ConflictFootprint {
     }
 }
 
+/// Validate a non-empty bounded text field, rejecting disallowed control characters (`CS-85`).
+pub(crate) fn validate_text_field(
+    raw: &str,
+    field_name: &str,
+    max_bytes: usize,
+) -> Result<String, MnemopiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(MnemopiError::InvalidArgument(format!(
+            "{field_name} must not be empty"
+        )));
+    }
+    if trimmed.len() > max_bytes {
+        return Err(MnemopiError::InvalidArgument(format!(
+            "{field_name} length {} exceeds maximum {max_bytes} bytes",
+            trimmed.len()
+        )));
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'))
+    {
+        return Err(MnemopiError::InvalidArgument(format!(
+            "{field_name} must not contain control characters"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validate a non-empty bounded search query.
+pub(crate) fn validate_query(raw: &str) -> Result<String, MnemopiError> {
+    validate_text_field(raw, "query", MAX_MEMORY_QUERY_BYTES)
+}
+
 /// Normalize, validate, and deduplicate optional tag lists with strict `CS-37` bounds.
 pub(crate) fn normalize_tags(raw_tags: Option<Vec<String>>) -> Result<Vec<String>, SdkError> {
     let Some(tags) = raw_tags else {
         return Ok(Vec::new());
     };
-    if tags.len() > MAX_TAGS {
+    if tags.len() > retain::MAX_TAGS {
         return Err(SdkError::InvalidArgument(format!(
-            "tags count {} exceeds maximum {MAX_TAGS}",
-            tags.len()
+            "tags count {} exceeds maximum {}",
+            tags.len(),
+            retain::MAX_TAGS
         )));
     }
     let mut normalized = Vec::with_capacity(tags.len());
@@ -298,10 +427,11 @@ pub(crate) fn normalize_tags(raw_tags: Option<Vec<String>>) -> Result<Vec<String
                 "tags must not contain empty strings".to_owned(),
             ));
         }
-        if trimmed.len() > MAX_TAG_BYTES {
+        if trimmed.len() > retain::MAX_TAG_BYTES {
             return Err(SdkError::InvalidArgument(format!(
-                "tag length {} exceeds maximum {MAX_TAG_BYTES} bytes",
-                trimmed.len()
+                "tag length {} exceeds maximum {} bytes",
+                trimmed.len(),
+                retain::MAX_TAG_BYTES
             )));
         }
         if trimmed.chars().any(char::is_control) {
@@ -332,31 +462,6 @@ pub(crate) fn extract_episode_tags(metadata: &serde_json::Value) -> Vec<String> 
         })
 }
 
-/// Validate a non-empty bounded search query.
-pub(crate) fn validate_query(raw: &str) -> Result<String, SdkError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(SdkError::InvalidArgument(
-            "query must not be empty".to_owned(),
-        ));
-    }
-    if trimmed.len() > MAX_MEMORY_QUERY_BYTES {
-        return Err(SdkError::InvalidArgument(format!(
-            "query length {} exceeds maximum {MAX_MEMORY_QUERY_BYTES} bytes",
-            trimmed.len()
-        )));
-    }
-    if trimmed
-        .chars()
-        .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'))
-    {
-        return Err(SdkError::InvalidArgument(
-            "query must not contain control characters".to_owned(),
-        ));
-    }
-    Ok(trimmed.to_owned())
-}
-
 /// Truncate UTF-8 text safely at a character boundary so the output never exceeds `max_bytes`.
 pub(crate) fn truncate_utf8_bytes(text: &str, max_bytes: usize, suffix: &str) -> (String, bool) {
     if text.len() <= max_bytes {
@@ -368,7 +473,7 @@ pub(crate) fn truncate_utf8_bytes(text: &str, max_bytes: usize, suffix: &str) ->
     (format!("{head}{suffix}"), true)
 }
 
-/// Execute blocking SQLite/filesystem work off the async executor, honoring cancellation.
+/// Execute blocking SQLite work off the async executor, honoring cancellation.
 ///
 /// The [`oms_sdk::CancelSignal`] is passed into `work` so mutating tools check cancellation
 /// *before* committing SQLite transactions and never discard an already-committed mutation.

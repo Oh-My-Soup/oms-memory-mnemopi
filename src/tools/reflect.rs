@@ -1,41 +1,41 @@
 //! `MemoryReflectTool` (`memory_reflect`) — synthesize consolidated reflections and beliefs.
 
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalSeverity, CapabilitySpec, ContentBlock, ExecutionContextScope, MountMode,
-    SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
+    ApprovalSeverity, CapabilitySpec, ContentBlock, MountMode, SchedulingClass, SpeculationClass,
+    ToolDescriptor, ToolInvocation, ToolOutput,
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
 
 use super::{
-    MAX_CONTEXT_BYTES, MAX_MEMORY_QUERY_BYTES, MAX_PREVIEW_BYTES, MAX_TOOL_OUTPUT_BYTES,
-    MemoryEntryId, MemoryScope, MemoryScopeFilter, memory_read_footprint, run_blocking_tool,
-    truncate_utf8_bytes, validate_query,
+    EpisodeId, MAX_MEMORY_QUERY_BYTES, MAX_PREVIEW_BYTES, MAX_TOOL_OUTPUT_BYTES, MemoryScope,
+    MemoryScopeFilter, MemoryToolScopes, memory_read_footprint, retain::MAX_CONTEXT_BYTES,
+    run_blocking_tool, truncate_utf8_bytes, validate_query, validate_text_field,
 };
 use crate::{
     beliefs::{BeliefLedger, BeliefRecord, BeliefStatus},
-    consolidate::reflect_with_max_exchanges,
+    consolidate::reflect_with_exchanges,
     db::{MnemopiStore, TripleRecord},
-    recall::{RecallHit, RecallOptions},
+    recall::{Exchanges, RecallFilter, RecallHit, RecallOptions},
 };
 
 /// Canonical tool identifier advertised by [`MemoryReflectTool`].
 pub const MEMORY_REFLECT_TOOL_ID: &str = "memory_reflect";
 
 /// Default `top_k` episodes incorporated per scope during reflection.
-pub const DEFAULT_REFLECT_TOP_K: usize = 10;
+pub(crate) const DEFAULT_REFLECT_TOP_K: usize = 10;
 
 /// Hard upper bound on `top_k` episodes per scope during reflection (`CS-37`).
-pub const MAX_REFLECT_TOP_K: usize = 50;
+pub(crate) const MAX_REFLECT_TOP_K: usize = 50;
 
 /// Hard upper bound on beliefs returned in a single reflection (`CS-37`).
-pub const MAX_REFLECT_BELIEFS: usize = 50;
+pub(crate) const MAX_REFLECT_BELIEFS: usize = 50;
 
 /// Hard upper bound on entity triples returned in a single reflection (`CS-37`).
-pub const MAX_REFLECT_TRIPLES: usize = 50;
+pub(crate) const MAX_REFLECT_TRIPLES: usize = 50;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,25 +55,22 @@ struct MemoryReflectInput {
 #[derive(Clone)]
 pub struct MemoryReflectTool {
     store: MnemopiStore,
-    default_scope: ExecutionContextScope,
+    scopes: MemoryToolScopes,
 }
 
 impl fmt::Debug for MemoryReflectTool {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("MemoryReflectTool")
-            .field("default_scope", &self.default_scope)
+            .field("scopes", &self.scopes)
             .finish_non_exhaustive()
     }
 }
 
 impl MemoryReflectTool {
-    /// Construct a new [`MemoryReflectTool`] bound to `store` and `default_scope`.
-    pub const fn new(store: MnemopiStore, default_scope: ExecutionContextScope) -> Self {
-        Self {
-            store,
-            default_scope,
-        }
+    /// Construct a new [`MemoryReflectTool`] bound to `store` and `scopes`.
+    pub const fn new(store: MnemopiStore, scopes: MemoryToolScopes) -> Self {
+        Self { store, scopes }
     }
 }
 
@@ -136,29 +133,14 @@ impl Tool for MemoryReflectTool {
             serde_json::from_value(invocation.arguments_json).map_err(|error| {
                 SdkError::InvalidArgument(format!("invalid memory_reflect arguments: {error}"))
             })?;
-        let query = validate_query(&input.query)?;
+        let query = validate_query(&input.query).map_err(SdkError::from)?;
         let context_opt = match input.context {
             None => None,
-            Some(raw_ctx) => {
-                let trimmed = raw_ctx.trim();
-                if trimmed.is_empty() {
-                    None
-                } else if trimmed.len() > MAX_CONTEXT_BYTES {
-                    return Err(SdkError::InvalidArgument(format!(
-                        "memory_reflect context length {} exceeds maximum {MAX_CONTEXT_BYTES} bytes",
-                        trimmed.len()
-                    )));
-                } else if trimmed
-                    .chars()
-                    .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'))
-                {
-                    return Err(SdkError::InvalidArgument(
-                        "memory_reflect context must not contain control characters".to_owned(),
-                    ));
-                } else {
-                    Some(trimmed.to_owned())
-                }
-            }
+            Some(raw_ctx) if raw_ctx.trim().is_empty() => None,
+            Some(raw_ctx) => Some(
+                validate_text_field(&raw_ctx, "memory_reflect context", MAX_CONTEXT_BYTES)
+                    .map_err(SdkError::from)?,
+            ),
         };
         let top_k = match input.top_k {
             None => DEFAULT_REFLECT_TOP_K,
@@ -175,6 +157,9 @@ impl Tool for MemoryReflectTool {
             Some(value) => value,
         };
         let scope_filter = input.scope;
+        let targets = scope_filter
+            .resolve_scope_targets(&self.scopes)
+            .map_err(SdkError::from)?;
         let include_history = input.include_belief_history;
 
         ctx.progress
@@ -186,7 +171,6 @@ impl Tool for MemoryReflectTool {
             .await?;
 
         let store = self.store.clone();
-        let default_scope = self.default_scope.clone();
         run_blocking_tool(ctx.cancel, move |cancel| {
             let effective_query = match &context_opt {
                 Some(extra) => format!("{query}\n{extra}"),
@@ -196,7 +180,10 @@ impl Tool for MemoryReflectTool {
                 top_k,
                 ..RecallOptions::default()
             };
-            let targets = scope_filter.resolve_scope_targets(&default_scope);
+            let filter = RecallFilter {
+                require_non_temporal_voice: true,
+                ..RecallFilter::default()
+            };
 
             let mut episodes: Vec<(MemoryScope, RecallHit)> = Vec::new();
             let mut active_beliefs: Vec<(MemoryScope, BeliefRecord)> = Vec::new();
@@ -211,9 +198,15 @@ impl Tool for MemoryReflectTool {
                             "memory_reflect cancelled during execution".to_owned(),
                         ));
                     }
-                    let summary =
-                        reflect_with_max_exchanges(&mut conn, &skey, &effective_query, &options, 0)
-                            .map_err(SdkError::from)?;
+                    let summary = reflect_with_exchanges(
+                        &mut conn,
+                        &skey,
+                        &effective_query,
+                        &options,
+                        Exchanges::None,
+                        &filter,
+                    )
+                    .map_err(SdkError::from)?;
                     for hit in summary.episodes {
                         episodes.push((logical_scope, hit));
                     }
@@ -240,13 +233,23 @@ impl Tool for MemoryReflectTool {
                 ));
             }
 
+            let mut lists_truncated = false;
+
             episodes.sort_by(|lhs, rhs| {
                 rhs.1
                     .score
                     .total_cmp(&lhs.1.score)
                     .then_with(|| lhs.1.episode.id.cmp(&rhs.1.episode.id))
             });
-            episodes.truncate(top_k);
+            if episodes.len() > top_k {
+                lists_truncated = true;
+                episodes.truncate(top_k);
+            }
+
+            let episode_scores: BTreeMap<&str, f64> = episodes
+                .iter()
+                .map(|(_, hit)| (hit.episode.id.as_str(), hit.score))
+                .collect();
 
             active_beliefs.sort_by(|lhs, rhs| {
                 rhs.1
@@ -255,7 +258,10 @@ impl Tool for MemoryReflectTool {
                     .then_with(|| rhs.1.created_at_ms.cmp(&lhs.1.created_at_ms))
                     .then_with(|| lhs.1.belief_id.cmp(&rhs.1.belief_id))
             });
-            active_beliefs.truncate(MAX_REFLECT_BELIEFS);
+            if active_beliefs.len() > MAX_REFLECT_BELIEFS {
+                lists_truncated = true;
+                active_beliefs.truncate(MAX_REFLECT_BELIEFS);
+            }
 
             historical_beliefs.sort_by(|lhs, rhs| {
                 rhs.1
@@ -263,9 +269,31 @@ impl Tool for MemoryReflectTool {
                     .cmp(&lhs.1.created_at_ms)
                     .then_with(|| lhs.1.belief_id.cmp(&rhs.1.belief_id))
             });
-            historical_beliefs.truncate(MAX_REFLECT_BELIEFS);
+            if historical_beliefs.len() > MAX_REFLECT_BELIEFS {
+                lists_truncated = true;
+                historical_beliefs.truncate(MAX_REFLECT_BELIEFS);
+            }
 
-            triples.truncate(MAX_REFLECT_TRIPLES);
+            // Rank triples belonging to the highest-scoring recalled episodes first so a busy
+            // project scope never crowds out relevant global triples.
+            triples.sort_by(|lhs, rhs| {
+                let lhs_score = episode_scores
+                    .get(lhs.1.episode_id.as_str())
+                    .copied()
+                    .unwrap_or(-1.0);
+                let rhs_score = episode_scores
+                    .get(rhs.1.episode_id.as_str())
+                    .copied()
+                    .unwrap_or(-1.0);
+                rhs_score
+                    .total_cmp(&lhs_score)
+                    .then_with(|| rhs.1.weight.total_cmp(&lhs.1.weight))
+                    .then_with(|| lhs.1.id.cmp(&rhs.1.id))
+            });
+            if triples.len() > MAX_REFLECT_TRIPLES {
+                lists_truncated = true;
+                triples.truncate(MAX_REFLECT_TRIPLES);
+            }
 
             if episodes.is_empty()
                 && active_beliefs.is_empty()
@@ -301,7 +329,7 @@ impl Tool for MemoryReflectTool {
             let mut episode_details = Vec::with_capacity(episodes.len());
             for (scope, hit) in &episodes {
                 let entry_id =
-                    MemoryEntryId::new(hit.episode.id.clone()).map_err(SdkError::from)?;
+                    EpisodeId::new(hit.episode.id.clone()).map_err(SdkError::from)?;
                 let uri = entry_id.memory_uri();
                 let (preview, clipped) =
                     truncate_utf8_bytes(&hit.episode.content, MAX_PREVIEW_BYTES, "…");
@@ -358,8 +386,9 @@ impl Tool for MemoryReflectTool {
             }
 
             let raw_text = lines.join("\n");
-            let (bounded_text, truncated) =
+            let (bounded_text, text_truncated) =
                 truncate_utf8_bytes(&raw_text, MAX_TOOL_OUTPUT_BYTES, "\n… [truncated]");
+            let truncated = text_truncated || lists_truncated;
 
             Ok(ToolOutput {
                 content_blocks: vec![ContentBlock::Text { text: bounded_text }],

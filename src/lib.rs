@@ -27,10 +27,7 @@ pub mod rewards;
 pub mod tools;
 pub mod uri;
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 use async_trait::async_trait;
 pub use beliefs::{
@@ -90,26 +87,20 @@ pub use rewards::{
 };
 use semver::Version;
 pub use tools::{
-    DEFAULT_RECALL_TOP_K, DEFAULT_REFLECT_TOP_K, DEFAULT_RETAIN_IMPORTANCE,
-    MAX_AUDIT_TRAIL_ENTRIES, MAX_CONTENT_BYTES, MAX_CONTEXT_BYTES, MAX_EVIDENCE_FILE_BYTES,
-    MAX_EVIDENCE_PATH_BYTES, MAX_EXTRACTED_RELATIONS, MAX_MEMORY_ENTRY_ID_LEN,
-    MAX_MEMORY_QUERY_BYTES, MAX_PREVIEW_BYTES, MAX_RECALL_TOP_K, MAX_REFLECT_BELIEFS,
-    MAX_REFLECT_TOP_K, MAX_REFLECT_TRIPLES, MAX_TAG_BYTES, MAX_TAGS, MAX_TOOL_OUTPUT_BYTES,
-    MEMORY_EDIT_TOOL_ID, MEMORY_RECALL_TOOL_ID, MEMORY_REFLECT_TOOL_ID, MEMORY_RETAIN_TOOL_ID,
-    MEMORY_STORE_HANDLE, MemoryAuditEntry, MemoryEditTool, MemoryEntryId, MemoryRecallTool,
-    MemoryReflectTool, MemoryRetainTool, MemoryScope, MemoryScopeFilter, ValidatedEvidence,
-    WORKSPACE_ROOT_HANDLE, mnemopi_tools,
+    EpisodeId, MEMORY_EDIT_TOOL_ID, MEMORY_RECALL_TOOL_ID, MEMORY_REFLECT_TOOL_ID,
+    MEMORY_RETAIN_TOOL_ID, MemoryAuditAction, MemoryAuditEntry, MemoryEditTool, MemoryRecallTool,
+    MemoryRedactor, MemoryReflectTool, MemoryRetainTool, MemoryScope, MemoryScopeFilter,
+    MemoryToolScopes, mnemopi_tools,
 };
 pub use uri::{
-    DEFAULT_URI_LIMIT, MAX_MEMORY_URI_LEN, MAX_URI_LIMIT, MAX_URI_OUTPUT_BYTES, MEMORY_URI_SCHEME,
-    MemoryUri, MemoryUriEntry, MemoryUriResource, parse_memory_uri, resolve_memory_uri,
-    resolve_memory_uri_for_scope,
+    MEMORY_URI_SCHEME, MemoryUri, MemoryUriEntry, MemoryUriResource, parse_memory_uri,
+    resolve_memory_uri,
 };
 
-use crate::recall::recall_with_few_exchanges;
+use crate::recall::{Exchanges, RecallFilter, recall_with_exchanges_filtered};
 
 /// Messages of earlier sessions that one prompt gets. Each has at most 2 KiB.
-const MAX_RECALLED_EXCHANGES: usize = 5;
+const MAX_RECALLED_EXCHANGES: NonZeroUsize = NonZeroUsize::MIN.saturating_add(4);
 
 /// Target triple of this build. Cargo only tells it to build scripts, and a crate with one needs an
 /// extra approval in a static profile.
@@ -282,12 +273,8 @@ impl MnemopiMemorySystem {
     }
 
     /// Build the suite of agent-callable [`oms_sdk::Tool`] wrappers backed by this memory system.
-    pub fn tools(
-        &self,
-        workspace_root: impl Into<PathBuf>,
-        default_scope: ExecutionContextScope,
-    ) -> Vec<Arc<dyn Tool>> {
-        mnemopi_tools(self.store.clone(), workspace_root, default_scope)
+    pub fn tools(&self, scopes: MemoryToolScopes, redactor: MemoryRedactor) -> Vec<Arc<dyn Tool>> {
+        mnemopi_tools(self.store.clone(), scopes, redactor)
     }
 
     /// Stage an item in `working_memory` awaiting consolidation.
@@ -497,7 +484,14 @@ impl MnemopiMemorySystem {
         };
         let hits = {
             let mut conn = self.store.lock()?;
-            recall_with_few_exchanges(&mut conn, &skey, query, &options, MAX_RECALLED_EXCHANGES)?
+            recall_with_exchanges_filtered(
+                &mut conn,
+                &skey,
+                query,
+                &options,
+                Exchanges::AtMost(MAX_RECALLED_EXCHANGES),
+                &RecallFilter::default(),
+            )?
         };
 
         let mut contributions = Vec::with_capacity(hits.len());

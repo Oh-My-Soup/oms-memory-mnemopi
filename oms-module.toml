@@ -20,3 +20,30 @@ negotiated_features = [
     "reward_wilson_rerank",
     "scope_deletion",
 ]
+
+[[interfaces]]
+slot = "tool"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = [
+    "memory_recall",
+    "memory_retain",
+    "memory_reflect",
+    "memory_edit",
+    "memory_uri_reader",
+]
+
+[[interfaces.capabilities]]
+cap = "session_read"
+
+[[interfaces.capabilities]]
+cap = "session_append"
+
+[[interfaces.capabilities]]
+cap = "fs_read"
+root_handle = "workspace-root"
+
+[interfaces.capabilities.constraints]
+max_read_bytes = 1048576
+allow_list_dir = false
+allow_subdirectories = true
