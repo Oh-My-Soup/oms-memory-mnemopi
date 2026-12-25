@@ -19,15 +19,15 @@ use super::{
     assistant_noted_text, memory_edit_footprint,
     retain::{
         BeliefInput, MAX_CONTENT_BYTES, ValidatedBeliefInput, belief_input_schema_json,
-        record_explicit_belief_tx, redact_belief_input, validate_belief_input,
+        redact_belief_input, validate_belief_input,
     },
     run_blocking_tool, truncate_utf8_bytes, validate_text_field,
 };
 use crate::{
-    beliefs::{BeliefAuthority, BeliefLedger, BeliefObserveOutcome},
+    beliefs::{BeliefAuthority, BeliefObserveOutcome},
     consolidate::{
         EpisodeContentUpdate, EpisodeUpdate, forget_episode_tx, invalidate_episode_tx,
-        strip_stale_content_metadata, update_episode_tx,
+        replace_episode_explicit_belief_tx, strip_stale_content_metadata, update_episode_tx,
     },
     db::{EXCHANGE_TIER, MnemopiError, MnemopiStore, get_episode_conn, now_unix_ms, scope_key},
 };
@@ -479,6 +479,11 @@ impl Tool for MemoryEditTool {
                         .filter(|_| content_changed)
                         .map(assistant_noted_text);
 
+                    let previous_claim_key = existing
+                        .metadata
+                        .get("belief_claim_key")
+                        .and_then(serde_json::Value::as_str);
+
                     if content_changed {
                         strip_stale_content_metadata(&mut meta_map);
                     }
@@ -496,9 +501,9 @@ impl Tool for MemoryEditTool {
                             new_embedding: None,
                             recalled_text: recalled_text.as_deref(),
                             belief_authority: BeliefAuthority::Inferred,
-                            explicit_belief_claim_key: belief
+                            explicit_belief: belief
                                 .as_ref()
-                                .map(|item| item.claim_key.as_str()),
+                                .map(|item| item.as_spec(BeliefAuthority::Inferred, "")),
                         })
                     } else {
                         None
@@ -509,28 +514,22 @@ impl Tool for MemoryEditTool {
                         new_metadata: &new_metadata,
                         now_ms,
                     };
-                    update_episode_tx(&tx, &existing, &update).map_err(SdkError::from)?;
+                    belief_outcome =
+                        update_episode_tx(&tx, &existing, &update).map_err(SdkError::from)?;
 
-                    if let Some(new_belief) = &belief {
-                        if !content_changed {
-                            BeliefLedger::remove_episodes_tx(
+                    if !content_changed {
+                        if let Some(new_belief) = &belief {
+                            let spec = new_belief.as_spec(BeliefAuthority::Inferred, "");
+                            let outcome = replace_episode_explicit_belief_tx(
                                 &tx,
-                                Some(&existing.scope_key),
-                                std::slice::from_ref(&existing.id),
+                                &existing,
+                                previous_claim_key,
+                                &spec,
+                                now_ms,
                             )
                             .map_err(SdkError::from)?;
+                            belief_outcome = Some(outcome);
                         }
-                        let outcome = record_explicit_belief_tx(
-                            &tx,
-                            &existing.scope_key,
-                            &existing.id,
-                            now_ms,
-                            new_belief,
-                            BeliefAuthority::Inferred,
-                            String::new(),
-                        )
-                        .map_err(SdkError::from)?;
-                        belief_outcome = Some(outcome);
                     }
                     audit_len
                 }

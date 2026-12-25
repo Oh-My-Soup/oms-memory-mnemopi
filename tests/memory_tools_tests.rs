@@ -3896,3 +3896,677 @@ async fn memory_uri_omits_audit_trail_from_lists_and_places_content_before_metad
         "content must precede metadata in memory://entry/<id> text"
     );
 }
+
+#[tokio::test]
+async fn memory_edit_belief_only_update_preserves_prose_beliefs_and_replaces_only_prior_explicit_belief()
+ {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let scope = project_scope("belief-only-edit-scoped");
+    let scopes = MemoryToolScopes::from_context_scope(scope.clone()).expect("project scope");
+    let skey = scope_key(&scope);
+
+    // 1. Consolidate a user prose memory ("editor is vim").
+    mem.retain_working(WorkingMemoryInput::new(&skey, "sess-1", "editor is vim"))
+        .expect("retain working vim");
+    let report = mem.consolidate(&scope).expect("consolidate vim");
+    let vim_id = report.promoted_episode_ids[0].clone();
+
+    let tools = mem.tools(scopes, noop_redactor());
+    let recall = &tools[0];
+    let retain = &tools[1];
+    let reflect = &tools[2];
+    let edit = &tools[3];
+
+    // Attach an unrelated explicit belief with unchanged content: prose belief `editor:is = vim`
+    // MUST remain active with User authority and its original evidence digest!
+    edit.execute(
+        make_invocation(
+            MEMORY_EDIT_TOOL_ID,
+            serde_json::json!({
+                "op": "update",
+                "id": vim_id,
+                "content": "editor is vim",
+                "belief": {
+                    "subject": "editor",
+                    "predicate": "theme",
+                    "value": "dark"
+                },
+                "reason": "Record editor theme without changing prose claim"
+            }),
+        ),
+        make_ctx(CancelSignal::never()),
+    )
+    .await
+    .expect("attach unrelated belief with unchanged content");
+
+    let beliefs_after_attach = mem.list_beliefs(&skey).expect("list beliefs");
+    assert_eq!(beliefs_after_attach.len(), 2);
+    assert!(
+        beliefs_after_attach.iter().any(|belief| {
+            belief.claim_key == "editor:is"
+                && belief.stance == "vim"
+                && belief.status == oms_memory_mnemopi::BeliefStatus::Active
+                && belief.authority == BeliefAuthority::User
+                && !belief.evidence_digest.is_empty()
+        }),
+        "prose-derived User belief `editor:is = vim` must survive unchanged-content belief edit: {beliefs_after_attach:?}"
+    );
+    assert!(
+        beliefs_after_attach.iter().any(|belief| {
+            belief.claim_key == "editor:theme"
+                && belief.stance == "dark"
+                && belief.status == oms_memory_mnemopi::BeliefStatus::Active
+                && belief.authority == BeliefAuthority::Inferred
+        }),
+        "explicit belief `editor:theme = dark` must be Active: {beliefs_after_attach:?}"
+    );
+
+    // Retaining conflicting "editor is emacs" must contradict `vim` so recall returns only `emacs`.
+    let emacs_out = retain
+        .execute(
+            make_invocation(
+                MEMORY_RETAIN_TOOL_ID,
+                serde_json::json!({
+                    "content": "editor is emacs",
+                    "scope": "project"
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("retain emacs");
+    let emacs_id = emacs_out.details_json["id"]
+        .as_str()
+        .expect("emacs id")
+        .to_owned();
+
+    let recalled = recall
+        .execute(
+            make_invocation(
+                MEMORY_RECALL_TOOL_ID,
+                serde_json::json!({
+                    "query": "editor",
+                    "scope": "project"
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("recall editor");
+    let hit_ids: Vec<&str> = recalled.details_json["hits"]
+        .as_array()
+        .expect("hits")
+        .iter()
+        .map(|item| item["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(
+        hit_ids,
+        vec![emacs_id.as_str()],
+        "contradicted vim entry must be suppressed once emacs supersedes preserved editor:is belief"
+    );
+
+    // 2. Updating an explicit belief on unchanged content replaces ONLY that explicit belief,
+    // fact, and triple (leaving no stale `us-east-1` triple or belief).
+    let deploy_out = retain
+        .execute(
+            make_invocation(
+                MEMORY_RETAIN_TOOL_ID,
+                serde_json::json!({
+                    "content": "Deployment topology notes for gateway cluster",
+                    "scope": "project",
+                    "belief": {
+                        "subject": "deploy",
+                        "predicate": "region",
+                        "value": "us-east-1"
+                    }
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("retain deploy region");
+    let deploy_id = deploy_out.details_json["id"]
+        .as_str()
+        .expect("deploy id")
+        .to_owned();
+
+    edit.execute(
+        make_invocation(
+            MEMORY_EDIT_TOOL_ID,
+            serde_json::json!({
+                "op": "update",
+                "id": deploy_id,
+                "content": "Deployment topology notes for gateway cluster",
+                "belief": {
+                    "subject": "deploy",
+                    "predicate": "region",
+                    "value": "eu-central-1"
+                },
+                "reason": "Fix region belief without changing prose"
+            }),
+        ),
+        make_ctx(CancelSignal::never()),
+    )
+    .await
+    .expect("update deploy region belief");
+
+    let deploy_beliefs: Vec<_> = mem
+        .list_beliefs(&skey)
+        .expect("list beliefs")
+        .into_iter()
+        .filter(|belief| belief.claim_key == "deploy:region")
+        .collect();
+    assert_eq!(deploy_beliefs.len(), 1);
+    assert_eq!(deploy_beliefs[0].stance, "eu-central-1");
+    assert_eq!(
+        deploy_beliefs[0].status,
+        oms_memory_mnemopi::BeliefStatus::Active
+    );
+
+    let reflected = reflect
+        .execute(
+            make_invocation(
+                MEMORY_REFLECT_TOOL_ID,
+                serde_json::json!({
+                    "query": "deploy region topology",
+                    "scope": "project"
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("reflect deploy");
+    let reflected_text = first_text(&reflected);
+    assert!(
+        reflected_text.contains("eu-central-1"),
+        "reflect must show updated deploy region: {reflected_text}"
+    );
+    assert!(
+        !reflected_text.contains("us-east-1"),
+        "reflect must NOT retain stale deploy:region triple or belief: {reflected_text}"
+    );
+
+    // 3. Switching to a different explicit claim_key on unchanged content removes the old
+    // explicit `deploy:region` belief/triple and records `deploy:tier = prod`.
+    edit.execute(
+        make_invocation(
+            MEMORY_EDIT_TOOL_ID,
+            serde_json::json!({
+                "op": "update",
+                "id": deploy_id,
+                "content": "Deployment topology notes for gateway cluster",
+                "belief": {
+                    "subject": "deploy",
+                    "predicate": "tier",
+                    "value": "prod"
+                },
+                "reason": "Reclassify explicit belief slot"
+            }),
+        ),
+        make_ctx(CancelSignal::never()),
+    )
+    .await
+    .expect("switch explicit claim key");
+
+    let after_switch = mem.list_beliefs(&skey).expect("list beliefs after switch");
+    assert!(
+        !after_switch
+            .iter()
+            .any(|belief| belief.claim_key == "deploy:region"),
+        "old explicit claim_key deploy:region must be removed on slot switch: {after_switch:?}"
+    );
+    assert!(
+        after_switch.iter().any(|belief| {
+            belief.claim_key == "deploy:tier"
+                && belief.stance == "prod"
+                && belief.status == oms_memory_mnemopi::BeliefStatus::Active
+        }),
+        "new explicit belief deploy:tier = prod must be Active: {after_switch:?}"
+    );
+}
+
+#[tokio::test]
+async fn memory_retain_and_memory_edit_share_relation_belief_indexing_and_schema_without_duplicate_triples()
+ {
+    let store = MnemopiStore::open_in_memory().expect("open store");
+    let scopes = project_scopes("unified-indexing-schema");
+    let skey = scope_key(scopes.project_scope().expect("project"));
+    let tools = mnemopi_tools(store.clone(), scopes, noop_redactor());
+    let retain = &tools[1];
+    let reflect = &tools[2];
+    let edit = &tools[3];
+
+    // Both tools must expose the exact same canonical `belief` JSON schema including the `:` rule.
+    let retain_belief_schema = &retain.descriptor().input_schema_json["properties"]["belief"];
+    let edit_belief_schema = &edit.descriptor().input_schema_json["properties"]["belief"];
+    assert_eq!(retain_belief_schema, edit_belief_schema);
+    let pred_desc = retain_belief_schema["properties"]["predicate"]["description"]
+        .as_str()
+        .expect("predicate description");
+    assert!(
+        pred_desc.contains(':'),
+        "belief.predicate schema description must document colon restriction: {pred_desc}"
+    );
+
+    // `memory_retain` with matching prose + explicit belief must store the triple exactly once.
+    retain
+        .execute(
+            make_invocation(
+                MEMORY_RETAIN_TOOL_ID,
+                serde_json::json!({
+                    "content": "Alice mentors Bob",
+                    "scope": "project",
+                    "belief": {
+                        "subject": "Alice",
+                        "predicate": "mentors",
+                        "value": "Bob"
+                    }
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("retain Alice mentors Bob");
+
+    // `memory_edit` with matching prose + explicit belief must also store the triple exactly once.
+    let seed = retain
+        .execute(
+            make_invocation(
+                MEMORY_RETAIN_TOOL_ID,
+                serde_json::json!({
+                    "content": "Initial draft note",
+                    "scope": "project"
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("retain seed");
+    let seed_id = seed.details_json["id"]
+        .as_str()
+        .expect("seed id")
+        .to_owned();
+
+    edit.execute(
+        make_invocation(
+            MEMORY_EDIT_TOOL_ID,
+            serde_json::json!({
+                "op": "update",
+                "id": seed_id,
+                "content": "Carol mentors Dave",
+                "belief": {
+                    "subject": "Carol",
+                    "predicate": "mentors",
+                    "value": "Dave"
+                },
+                "reason": "Replace draft with verified mentorship relation"
+            }),
+        ),
+        make_ctx(CancelSignal::never()),
+    )
+    .await
+    .expect("edit to Carol mentors Dave");
+
+    let triples = store.list_triples(&skey).expect("list triples");
+    let alice_count = triples
+        .iter()
+        .filter(|triple| {
+            triple.subject.eq_ignore_ascii_case("alice")
+                && triple.predicate.eq_ignore_ascii_case("mentors")
+                && triple.object.eq_ignore_ascii_case("bob")
+        })
+        .count();
+    let carol_count = triples
+        .iter()
+        .filter(|triple| {
+            triple.subject.eq_ignore_ascii_case("carol")
+                && triple.predicate.eq_ignore_ascii_case("mentors")
+                && triple.object.eq_ignore_ascii_case("dave")
+        })
+        .count();
+    assert_eq!(
+        alice_count, 1,
+        "memory_retain must not duplicate matching explicit+prose triple: {triples:?}"
+    );
+    assert_eq!(
+        carol_count, 1,
+        "memory_edit must not duplicate matching explicit+prose triple: {triples:?}"
+    );
+
+    let reflected_carol = reflect
+        .execute(
+            make_invocation(
+                MEMORY_REFLECT_TOOL_ID,
+                serde_json::json!({
+                    "query": "Carol",
+                    "scope": "project"
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("reflect Carol");
+    let reflected_triples = reflected_carol.details_json["triples"]
+        .as_array()
+        .expect("triples");
+    assert_eq!(reflected_triples.len(), 1);
+    assert_eq!(reflected_triples[0]["triple"]["subject"], "Carol");
+    assert_eq!(reflected_triples[0]["triple"]["predicate"], "mentors");
+    assert_eq!(reflected_triples[0]["triple"]["object"], "Dave");
+}
+
+#[tokio::test]
+async fn belief_confirmation_preserves_stronger_authority_and_evidence_digest() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let scope = project_scope("confirmation-preserves-provenance");
+    let scopes = MemoryToolScopes::from_context_scope(scope.clone()).expect("project scope");
+    let skey = scope_key(&scope);
+
+    // 1. Consolidate user claim ("editor is vim") -> User authority + SHA-256 digest.
+    mem.retain_working(WorkingMemoryInput::new(&skey, "sess-1", "editor is vim"))
+        .expect("retain working vim");
+    mem.consolidate(&scope).expect("consolidate vim");
+
+    let initial_beliefs = mem.list_beliefs(&skey).expect("initial beliefs");
+    assert_eq!(initial_beliefs.len(), 1);
+    assert_eq!(initial_beliefs[0].authority, BeliefAuthority::User);
+    let original_digest = initial_beliefs[0].evidence_digest.clone();
+    assert_ne!(original_digest, "");
+    let initial_confidence = initial_beliefs[0].confidence;
+
+    // 2. Confirm the exact same claim via `memory_retain` (Inferred, empty digest).
+    let tools = mem.tools(scopes, noop_redactor());
+    let retain = &tools[1];
+    let edit = &tools[3];
+    let retained = retain
+        .execute(
+            make_invocation(
+                MEMORY_RETAIN_TOOL_ID,
+                serde_json::json!({
+                    "content": "editor is vim",
+                    "scope": "project"
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("retain confirming vim");
+    let retained_id = retained.details_json["id"]
+        .as_str()
+        .expect("retained id")
+        .to_owned();
+
+    let after_confirm = mem.list_beliefs(&skey).expect("beliefs after confirm");
+    assert_eq!(after_confirm.len(), 1);
+    assert_eq!(after_confirm[0].authority, BeliefAuthority::User);
+    assert_eq!(after_confirm[0].evidence_digest, original_digest);
+    assert!(
+        after_confirm[0].confidence > initial_confidence,
+        "confirming observation should reinforce confidence while keeping User authority"
+    );
+
+    // 3. Forgetting the confirming `memory_retain` entry preserves the User belief and digest.
+    edit.execute(
+        make_invocation(
+            MEMORY_EDIT_TOOL_ID,
+            serde_json::json!({
+                "op": "forget",
+                "id": retained_id,
+                "reason": "Drop duplicate assistant note"
+            }),
+        ),
+        make_ctx(CancelSignal::never()),
+    )
+    .await
+    .expect("forget confirming entry");
+
+    let after_forget = mem.list_beliefs(&skey).expect("beliefs after forget");
+    assert_eq!(after_forget.len(), 1);
+    assert_eq!(
+        after_forget[0].status,
+        oms_memory_mnemopi::BeliefStatus::Active
+    );
+    assert_eq!(after_forget[0].authority, BeliefAuthority::User);
+    assert_eq!(after_forget[0].evidence_digest, original_digest);
+}
+
+#[tokio::test]
+async fn forgetting_or_rewriting_contradicting_memory_reactivates_replaced_live_belief() {
+    let mem = MnemopiMemorySystem::open_in_memory().expect("open mnemopi");
+    let scope = project_scope("reactivate-replaced-belief");
+    let scopes = MemoryToolScopes::from_context_scope(scope.clone()).expect("project scope");
+    let skey = scope_key(&scope);
+
+    // 1. Consolidate initial claim ("editor is vim").
+    mem.retain_working(WorkingMemoryInput::new(&skey, "sess-1", "editor is vim"))
+        .expect("retain working vim");
+    let report = mem.consolidate(&scope).expect("consolidate vim");
+    let vim_id = report.promoted_episode_ids[0].clone();
+
+    let tools = mem.tools(scopes, noop_redactor());
+    let recall = &tools[0];
+    let retain = &tools[1];
+    let edit = &tools[3];
+
+    // 2. Retain conflicting claim ("editor is emacs") -> vim becomes Contradicted & suppressed.
+    let emacs_out = retain
+        .execute(
+            make_invocation(
+                MEMORY_RETAIN_TOOL_ID,
+                serde_json::json!({
+                    "content": "editor is emacs",
+                    "scope": "project"
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("retain emacs");
+    let emacs_id = emacs_out.details_json["id"]
+        .as_str()
+        .expect("emacs id")
+        .to_owned();
+
+    let recalled_while_contradicted = recall
+        .execute(
+            make_invocation(
+                MEMORY_RECALL_TOOL_ID,
+                serde_json::json!({
+                    "query": "editor",
+                    "scope": "project"
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("recall while contradicted");
+    let ids_while_contradicted: Vec<&str> = recalled_while_contradicted.details_json["hits"]
+        .as_array()
+        .expect("hits")
+        .iter()
+        .map(|item| item["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids_while_contradicted, vec![emacs_id.as_str()]);
+
+    // 3. Forget the mistaken `emacs` entry -> `vim` must reactivate to Active and be recallable!
+    edit.execute(
+        make_invocation(
+            MEMORY_EDIT_TOOL_ID,
+            serde_json::json!({
+                "op": "forget",
+                "id": emacs_id,
+                "reason": "Mistaken note about emacs"
+            }),
+        ),
+        make_ctx(CancelSignal::never()),
+    )
+    .await
+    .expect("forget emacs");
+
+    let beliefs_after_forget = mem.list_beliefs(&skey).expect("beliefs after forget");
+    assert_eq!(beliefs_after_forget.len(), 1);
+    assert_eq!(beliefs_after_forget[0].stance, "vim");
+    assert_eq!(
+        beliefs_after_forget[0].status,
+        oms_memory_mnemopi::BeliefStatus::Active
+    );
+    assert_eq!(beliefs_after_forget[0].superseded_by, None);
+
+    let recalled_after_forget = recall
+        .execute(
+            make_invocation(
+                MEMORY_RECALL_TOOL_ID,
+                serde_json::json!({
+                    "query": "editor",
+                    "scope": "project"
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("recall after forget");
+    let ids_after_forget: Vec<&str> = recalled_after_forget.details_json["hits"]
+        .as_array()
+        .expect("hits")
+        .iter()
+        .map(|item| item["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids_after_forget, vec![vim_id.as_str()]);
+
+    // 4. Retain another contradicting entry ("editor is helix") and then rewrite its topic to
+    // "database is postgres" -> `vim` must reactivate again!
+    let helix_out = retain
+        .execute(
+            make_invocation(
+                MEMORY_RETAIN_TOOL_ID,
+                serde_json::json!({
+                    "content": "editor is helix",
+                    "scope": "project"
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("retain helix");
+    let helix_id = helix_out.details_json["id"]
+        .as_str()
+        .expect("helix id")
+        .to_owned();
+
+    edit.execute(
+        make_invocation(
+            MEMORY_EDIT_TOOL_ID,
+            serde_json::json!({
+                "op": "update",
+                "id": helix_id,
+                "content": "database is postgres",
+                "reason": "Fix misfiled note topic"
+            }),
+        ),
+        make_ctx(CancelSignal::never()),
+    )
+    .await
+    .expect("rewrite helix to database");
+
+    let beliefs_after_rewrite = mem.list_beliefs(&skey).expect("beliefs after rewrite");
+    assert!(
+        beliefs_after_rewrite.iter().any(|belief| {
+            belief.claim_key == "editor:is"
+                && belief.stance == "vim"
+                && belief.status == oms_memory_mnemopi::BeliefStatus::Active
+                && belief.superseded_by.is_none()
+        }),
+        "rewriting contradicting memory to another topic must reactivate vim: {beliefs_after_rewrite:?}"
+    );
+    assert!(
+        beliefs_after_rewrite.iter().any(|belief| {
+            belief.claim_key == "database:is"
+                && belief.stance == "postgres"
+                && belief.status == oms_memory_mnemopi::BeliefStatus::Active
+        }),
+        "rewritten memory must record its new belief: {beliefs_after_rewrite:?}"
+    );
+
+    let recalled_after_rewrite = recall
+        .execute(
+            make_invocation(
+                MEMORY_RECALL_TOOL_ID,
+                serde_json::json!({
+                    "query": "editor",
+                    "scope": "project"
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("recall after rewrite");
+    let ids_after_rewrite: Vec<&str> = recalled_after_rewrite.details_json["hits"]
+        .as_array()
+        .expect("hits")
+        .iter()
+        .map(|item| item["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids_after_rewrite, vec![vim_id.as_str()]);
+
+    // 5. If the replaced belief's episode was already invalidated (row remains in belief_ledger
+    // with `invalidated = 1`), forgetting the replacing memory must NOT reactivate the dead belief.
+    let nano_out = retain
+        .execute(
+            make_invocation(
+                MEMORY_RETAIN_TOOL_ID,
+                serde_json::json!({
+                    "content": "editor is nano",
+                    "scope": "project"
+                }),
+            ),
+            make_ctx(CancelSignal::never()),
+        )
+        .await
+        .expect("retain nano");
+    let nano_id = nano_out.details_json["id"]
+        .as_str()
+        .expect("nano id")
+        .to_owned();
+
+    edit.execute(
+        make_invocation(
+            MEMORY_EDIT_TOOL_ID,
+            serde_json::json!({
+                "op": "invalidate",
+                "id": vim_id,
+                "reason": "Invalidate old vim memory before forgetting nano"
+            }),
+        ),
+        make_ctx(CancelSignal::never()),
+    )
+    .await
+    .expect("invalidate vim");
+
+    edit.execute(
+        make_invocation(
+            MEMORY_EDIT_TOOL_ID,
+            serde_json::json!({
+                "op": "forget",
+                "id": nano_id,
+                "reason": "Delete nano memory next"
+            }),
+        ),
+        make_ctx(CancelSignal::never()),
+    )
+    .await
+    .expect("forget nano");
+
+    let active_editor_beliefs: Vec<_> = mem
+        .list_beliefs(&skey)
+        .expect("list beliefs")
+        .into_iter()
+        .filter(|belief| {
+            belief.claim_key == "editor:is"
+                && belief.status == oms_memory_mnemopi::BeliefStatus::Active
+        })
+        .collect();
+    assert_eq!(
+        active_editor_beliefs,
+        [] as [oms_memory_mnemopi::BeliefRecord; 0]
+    );
+}
