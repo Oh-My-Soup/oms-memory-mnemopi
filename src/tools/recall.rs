@@ -294,7 +294,7 @@ impl Tool for MemoryRecallTool {
                 min_importance,
                 min_created_at_ms: cutoff_ms,
                 tags: filter_tags,
-                require_non_temporal_voice: true,
+                require_grounded_voice: true,
             };
 
             let mut merged: Vec<ScopedRecallHit> = Vec::new();

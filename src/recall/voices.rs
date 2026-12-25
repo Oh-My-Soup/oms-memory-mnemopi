@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use oms_contracts::SessionId;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, named_params};
 
 use super::{
     DEFAULT_TEMPORAL_DECAY_DAYS, GRAPH_VOICE_MAX_DEPTH, GRAPH_VOICE_MAX_FRONTIER, PolyphonicVoice,
@@ -14,6 +14,28 @@ use crate::db::{
     hash_ngram_embed, map_episode_row, normalize_vector, sanitize_finite_f64, tokenize_words,
     u64_to_i64,
 };
+
+/// Single SQL predicate clause for [`RecallFilter`] shared across all five voices (`CS-85`).
+///
+/// Every query using this clause MUST alias `episodic_memory` as `e` and bind
+/// `:min_importance`, `:min_created_at_ms`, and `:tags_json`.
+macro_rules! sql_episode_filter_clause {
+    () => {
+        "
+           AND (:min_importance IS NULL OR e.importance >= :min_importance)
+           AND (:min_created_at_ms IS NULL OR e.created_at_ms >= :min_created_at_ms)
+           AND (:tags_json IS NULL OR (
+                json_valid(e.metadata_json)
+                AND json_type(e.metadata_json, '$.tags') = 'array'
+                AND EXISTS (
+                    SELECT 1
+                    FROM json_each(e.metadata_json, '$.tags') jt
+                    WHERE jt.type = 'text'
+                      AND lower(trim(CAST(jt.value AS TEXT))) IN (SELECT value FROM json_each(:tags_json))
+                )
+           ))"
+    };
+}
 
 /// Pre-serialized SQL parameters for [`RecallFilter`] pushed into every voice query before
 /// `VOICE_MAX_RESULTS` truncation and MMR selection.
@@ -40,6 +62,12 @@ impl SqlRecallFilter {
             min_created_at_ms,
             tags_json,
         })
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.min_importance.is_none()
+            && self.min_created_at_ms.is_none()
+            && self.tags_json.is_none()
     }
 }
 
@@ -130,45 +158,36 @@ pub(super) fn fts_voice_filtered(
     }
     let fts_query = clauses.join(" OR ");
 
-    let mut stmt = conn.prepare(
-        "SELECT e.id, e.tier = ?3, bm25(fts_episodes) AS bm25_rank
+    let mut stmt = conn.prepare(concat!(
+        "SELECT e.id, e.tier = :exchange_tier, bm25(fts_episodes) AS bm25_rank
          FROM fts_episodes
          JOIN episodic_memory e ON e.id = fts_episodes.episode_id
-         WHERE fts_episodes MATCH ?1
-           AND e.scope_key = ?2
+         WHERE fts_episodes MATCH :fts_query
+           AND e.scope_key = :scope_key
            AND e.forgotten = 0
            AND e.invalidated = 0
-           AND (e.tier != ?3
-                OR (?4 AND (?5 IS NULL
-                            OR json_extract(e.metadata_json, '$.session_id') IS NOT ?5)))
-           AND (?6 IS NULL OR e.importance >= ?6)
-           AND (?7 IS NULL OR e.created_at_ms >= ?7)
-           AND (?8 IS NULL OR (
-                json_valid(e.metadata_json)
-                AND json_type(e.metadata_json, '$.tags') = 'array'
-                AND EXISTS (
-                    SELECT 1
-                    FROM json_each(e.metadata_json, '$.tags') jt
-                    WHERE jt.type = 'text'
-                      AND lower(trim(CAST(jt.value AS TEXT))) IN (SELECT value FROM json_each(?8))
-                )
-           ))
-         ORDER BY bm25_rank ASC, e.id ASC",
-    )?;
+           AND (e.tier != :exchange_tier
+                OR (:allow_exchanges AND (:excluded_session IS NULL
+                            OR json_extract(e.metadata_json, '$.session_id') IS NOT :excluded_session)))",
+        sql_episode_filter_clause!(),
+        "
+         ORDER BY bm25_rank ASC, e.id ASC"
+    ))?;
     let excluded_id = exclude_session
         .map(|session_id| u64_to_i64(session_id.as_u64(), "session_id"))
         .transpose()?;
+    let allow_exchanges = include_exchanges && has_content_words;
     let rows = stmt.query_map(
-        params![
-            fts_query,
-            scope_key,
-            EXCHANGE_TIER,
-            include_exchanges && has_content_words,
-            excluded_id,
-            filter.min_importance,
-            filter.min_created_at_ms,
-            filter.tags_json,
-        ],
+        named_params! {
+            ":fts_query": fts_query,
+            ":scope_key": scope_key,
+            ":exchange_tier": EXCHANGE_TIER,
+            ":allow_exchanges": allow_exchanges,
+            ":excluded_session": excluded_id,
+            ":min_importance": filter.min_importance,
+            ":min_created_at_ms": filter.min_created_at_ms,
+            ":tags_json": filter.tags_json,
+        },
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
     )?;
 
@@ -244,35 +263,25 @@ pub(super) fn vector_voice_filtered(
         return Ok(Vec::new());
     }
 
-    let mut stmt = conn.prepare(
-        "SELECT id, scope_key, content, tier, importance, created_at_ms, last_accessed_ms,
-                access_count, embedding_blob, binary_vec, forgotten, invalidated, placement,
-                content_digest, blob_ref, metadata_json
-         FROM episodic_memory
-         WHERE scope_key = ?1 AND forgotten = 0 AND invalidated = 0
-           AND (?2 IS NULL OR tier != ?3 OR id IN (SELECT value FROM json_each(?2)))
-           AND (?4 IS NULL OR importance >= ?4)
-           AND (?5 IS NULL OR created_at_ms >= ?5)
-           AND (?6 IS NULL OR (
-                json_valid(metadata_json)
-                AND json_type(metadata_json, '$.tags') = 'array'
-                AND EXISTS (
-                    SELECT 1
-                    FROM json_each(metadata_json, '$.tags') jt
-                    WHERE jt.type = 'text'
-                      AND lower(trim(CAST(jt.value AS TEXT))) IN (SELECT value FROM json_each(?6))
-                )
-           ))",
-    )?;
+    let mut stmt = conn.prepare(concat!(
+        "SELECT e.id, e.scope_key, e.content, e.tier, e.importance, e.created_at_ms,
+                e.last_accessed_ms, e.access_count, e.embedding_blob, e.binary_vec, e.forgotten,
+                e.invalidated, e.placement, e.content_digest, e.blob_ref, e.metadata_json
+         FROM episodic_memory e
+         WHERE e.scope_key = :scope_key AND e.forgotten = 0 AND e.invalidated = 0
+           AND (:exchange_ids IS NULL OR e.tier != :exchange_tier
+                OR e.id IN (SELECT value FROM json_each(:exchange_ids)))",
+        sql_episode_filter_clause!()
+    ))?;
     let rows = stmt.query_map(
-        params![
-            scope_key,
-            exchange_ids,
-            EXCHANGE_TIER,
-            filter.min_importance,
-            filter.min_created_at_ms,
-            filter.tags_json,
-        ],
+        named_params! {
+            ":scope_key": scope_key,
+            ":exchange_ids": exchange_ids,
+            ":exchange_tier": EXCHANGE_TIER,
+            ":min_importance": filter.min_importance,
+            ":min_created_at_ms": filter.min_created_at_ms,
+            ":tags_json": filter.tags_json,
+        },
         map_episode_row,
     )?;
 
@@ -367,38 +376,26 @@ pub(super) fn graph_voice_filtered(
         return Ok(Vec::new());
     }
 
+    // Traverse all active triples in the scope so intermediate bridge memories that do not
+    // themselves match `filter` can still connect query seeds to matching episodes; apply
+    // `filter` only to the candidate episodes returned by the voice before `VOICE_MAX_RESULTS`.
     let mut stmt = conn.prepare(
         "SELECT t.episode_id, t.subject, t.object, t.weight
          FROM triples t
          JOIN episodic_memory e ON e.id = t.episode_id
-         WHERE t.scope_key = ?1
-           AND e.scope_key = ?1
+         WHERE t.scope_key = :scope_key
+           AND e.scope_key = :scope_key
            AND e.forgotten = 0
            AND e.invalidated = 0
-           AND (?2 OR e.tier != ?3)
-           AND (?4 IS NULL OR e.importance >= ?4)
-           AND (?5 IS NULL OR e.created_at_ms >= ?5)
-           AND (?6 IS NULL OR (
-                json_valid(e.metadata_json)
-                AND json_type(e.metadata_json, '$.tags') = 'array'
-                AND EXISTS (
-                    SELECT 1
-                    FROM json_each(e.metadata_json, '$.tags') jt
-                    WHERE jt.type = 'text'
-                      AND lower(trim(CAST(jt.value AS TEXT))) IN (SELECT value FROM json_each(?6))
-                )
-           ))",
+           AND (:include_exchanges OR e.tier != :exchange_tier)",
     )?;
     let all_triples: Vec<(String, String, String, f64)> = stmt
         .query_map(
-            params![
-                scope_key,
-                include_exchanges,
-                EXCHANGE_TIER,
-                filter.min_importance,
-                filter.min_created_at_ms,
-                filter.tags_json,
-            ],
+            named_params! {
+                ":scope_key": scope_key,
+                ":include_exchanges": include_exchanges,
+                ":exchange_tier": EXCHANGE_TIER,
+            },
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -451,7 +448,7 @@ pub(super) fn graph_voice_filtered(
         .collect();
 
     for depth in 2..=GRAPH_VOICE_MAX_DEPTH {
-        if current_frontier.is_empty() || best_scores.len() >= VOICE_MAX_RESULTS {
+        if current_frontier.is_empty() {
             break;
         }
         let expanding: BTreeSet<String> = current_frontier.into_iter().collect();
@@ -487,6 +484,31 @@ pub(super) fn graph_voice_filtered(
             }
         }
         current_frontier = next_frontier.into_iter().collect();
+    }
+
+    if !filter.is_empty() && !best_scores.is_empty() {
+        let candidate_ids: Vec<&str> = best_scores.keys().map(String::as_str).collect();
+        let candidate_ids_json = serde_json::to_string(&candidate_ids)?;
+        let mut filter_stmt = conn.prepare(concat!(
+            "SELECT e.id
+             FROM episodic_memory e
+             WHERE e.scope_key = :scope_key
+               AND e.id IN (SELECT value FROM json_each(:candidate_ids))",
+            sql_episode_filter_clause!()
+        ))?;
+        let allowed_ids: BTreeSet<String> = filter_stmt
+            .query_map(
+                named_params! {
+                    ":scope_key": scope_key,
+                    ":candidate_ids": candidate_ids_json,
+                    ":min_importance": filter.min_importance,
+                    ":min_created_at_ms": filter.min_created_at_ms,
+                    ":tags_json": filter.tags_json,
+                },
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        best_scores.retain(|ep_id, _| allowed_ids.contains(ep_id));
     }
 
     let mut hits: Vec<VoiceHit> = best_scores
@@ -527,37 +549,26 @@ pub(super) fn fact_voice_filtered(
         return Ok(Vec::new());
     }
 
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(concat!(
         "SELECT f.episode_id, f.subject, f.predicate, f.object, f.confidence
          FROM facts f
          JOIN episodic_memory e ON e.id = f.episode_id
-         WHERE f.scope_key = ?1
-           AND e.scope_key = ?1
+         WHERE f.scope_key = :scope_key
+           AND e.scope_key = :scope_key
            AND e.forgotten = 0
            AND e.invalidated = 0
-           AND (?2 OR e.tier != ?3)
-           AND (?4 IS NULL OR e.importance >= ?4)
-           AND (?5 IS NULL OR e.created_at_ms >= ?5)
-           AND (?6 IS NULL OR (
-                json_valid(e.metadata_json)
-                AND json_type(e.metadata_json, '$.tags') = 'array'
-                AND EXISTS (
-                    SELECT 1
-                    FROM json_each(e.metadata_json, '$.tags') jt
-                    WHERE jt.type = 'text'
-                      AND lower(trim(CAST(jt.value AS TEXT))) IN (SELECT value FROM json_each(?6))
-                )
-           ))",
-    )?;
+           AND (:include_exchanges OR e.tier != :exchange_tier)",
+        sql_episode_filter_clause!()
+    ))?;
     let rows = stmt.query_map(
-        params![
-            scope_key,
-            include_exchanges,
-            EXCHANGE_TIER,
-            filter.min_importance,
-            filter.min_created_at_ms,
-            filter.tags_json,
-        ],
+        named_params! {
+            ":scope_key": scope_key,
+            ":include_exchanges": include_exchanges,
+            ":exchange_tier": EXCHANGE_TIER,
+            ":min_importance": filter.min_importance,
+            ":min_created_at_ms": filter.min_created_at_ms,
+            ":tags_json": filter.tags_json,
+        },
         |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -649,36 +660,27 @@ pub(super) fn temporal_voice_filtered(
     } else {
         DEFAULT_TEMPORAL_DECAY_DAYS
     };
-    let mut stmt = conn.prepare(
-        "SELECT id, created_at_ms, importance
-         FROM episodic_memory
-         WHERE scope_key = ?1 AND forgotten = 0 AND invalidated = 0
-           AND (?3 IS NULL OR tier != ?4 OR id IN (SELECT value FROM json_each(?3)))
-           AND (?5 IS NULL OR importance >= ?5)
-           AND (?6 IS NULL OR created_at_ms >= ?6)
-           AND (?7 IS NULL OR (
-                json_valid(metadata_json)
-                AND json_type(metadata_json, '$.tags') = 'array'
-                AND EXISTS (
-                    SELECT 1
-                    FROM json_each(metadata_json, '$.tags') jt
-                    WHERE jt.type = 'text'
-                      AND lower(trim(CAST(jt.value AS TEXT))) IN (SELECT value FROM json_each(?7))
-                )
-           ))
-         ORDER BY created_at_ms DESC, id ASC
-         LIMIT ?2",
-    )?;
+    let mut stmt = conn.prepare(concat!(
+        "SELECT e.id, e.created_at_ms, e.importance
+         FROM episodic_memory e
+         WHERE e.scope_key = :scope_key AND e.forgotten = 0 AND e.invalidated = 0
+           AND (:exchange_ids IS NULL OR e.tier != :exchange_tier
+                OR e.id IN (SELECT value FROM json_each(:exchange_ids)))",
+        sql_episode_filter_clause!(),
+        "
+         ORDER BY e.created_at_ms DESC, e.id ASC
+         LIMIT :limit"
+    ))?;
     let rows = stmt.query_map(
-        params![
-            scope_key,
-            max_results as i64,
-            exchange_ids,
-            EXCHANGE_TIER,
-            filter.min_importance,
-            filter.min_created_at_ms,
-            filter.tags_json,
-        ],
+        named_params! {
+            ":scope_key": scope_key,
+            ":limit": max_results as i64,
+            ":exchange_ids": exchange_ids,
+            ":exchange_tier": EXCHANGE_TIER,
+            ":min_importance": filter.min_importance,
+            ":min_created_at_ms": filter.min_created_at_ms,
+            ":tags_json": filter.tags_json,
+        },
         |row| {
             Ok((
                 row.get::<_, String>(0)?,

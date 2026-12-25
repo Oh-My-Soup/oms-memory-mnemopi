@@ -8,11 +8,11 @@
 use std::sync::Arc;
 
 use oms_contracts::{
-    CapabilityEpoch, CapabilitySpec, ContentDigest, LeaseEpoch, PolicyEpoch, RelativeResourcePath,
-    ResourceHandleId, ToolInvocation,
+    CapabilitySpec, ContentDigest, RelativeResourcePath, ResourceHandleId, ToolInvocation,
 };
 use oms_sdk::{
-    CancelSignal, HostCapProxy, HostFsReadRequest, SdkError, fs_grant::authorize_fs_read,
+    CancelSignal, EpochSnapshot, HostCapProxy, HostFsReadRequest, SdkError,
+    fs_grant::authorize_fs_read,
 };
 use serde::{Deserialize, Serialize};
 
@@ -38,11 +38,6 @@ pub(crate) struct ValidatedEvidence {
     pub(crate) byte_size: u64,
 }
 
-fn is_reserved_metadata_segment(segment: &str) -> bool {
-    let lower = segment.to_ascii_lowercase();
-    lower == ".git" || lower == ".oms" || lower.starts_with(".oms-")
-}
-
 fn contains_private_key_material(text: &str) -> bool {
     text.contains("PRIVATE KEY-----")
         || text.contains("PRIVATE KEY BLOCK-----")
@@ -53,8 +48,7 @@ fn contains_private_key_material(text: &str) -> bool {
 /// Lexically validate an `evidence_path` without performing any filesystem I/O.
 ///
 /// Rejects empty paths, oversized paths, control characters, backslashes, wildcards, home paths
-/// (`~`), absolute paths, drive prefixes, `..` traversal, root `.`, and reserved VCS/OMS metadata
-/// components (`.git`, `.oms`, `.oms-*`).
+/// (`~`), absolute paths, drive prefixes, `..` traversal, and root `.`.
 pub(crate) fn validate_evidence_path_lexical(
     raw: &str,
 ) -> Result<RelativeResourcePath, MnemopiError> {
@@ -95,13 +89,6 @@ pub(crate) fn validate_evidence_path_lexical(
             "evidence_path must name a file inside the workspace".to_owned(),
         ));
     }
-    for segment in rel_path.as_str().split('/') {
-        if is_reserved_metadata_segment(segment) {
-            return Err(MnemopiError::InvalidArgument(
-                "evidence_path must not reference reserved VCS or OMS metadata paths".to_owned(),
-            ));
-        }
-    }
     Ok(rel_path)
 }
 
@@ -138,23 +125,6 @@ fn select_granted_fs_read(
     ))
 }
 
-fn extract_fencing_epochs(
-    invocation: &ToolInvocation,
-) -> (LeaseEpoch, PolicyEpoch, CapabilityEpoch) {
-    match &invocation.binding {
-        Some(binding) => (
-            binding.lease_epoch,
-            binding.policy_epoch,
-            binding.capability_epoch,
-        ),
-        None => (
-            LeaseEpoch::initial(),
-            PolicyEpoch::initial(),
-            CapabilityEpoch::initial(),
-        ),
-    }
-}
-
 /// Read `rel_path` strictly through `host_caps.fs_read` using the invocation's granted `FsRead`
 /// root handle and fencing epochs, validate UTF-8 text and absence of private key material, and
 /// return its SHA-256 [`ValidatedEvidence`].
@@ -166,7 +136,7 @@ pub(crate) async fn read_and_hash_evidence_via_broker(
 ) -> Result<ValidatedEvidence, SdkError> {
     let (root_handle, effective_max_bytes) =
         select_granted_fs_read(&invocation.granted_capabilities, rel_path)?;
-    let (lease_epoch, policy_epoch, capability_epoch) = extract_fencing_epochs(invocation);
+    let epochs = EpochSnapshot::from_invocation(invocation);
 
     let max_bytes_u64 = u64::try_from(effective_max_bytes).unwrap_or(u64::MAX);
     let mut bytes = Vec::new();
@@ -193,9 +163,9 @@ pub(crate) async fn read_and_hash_evidence_via_broker(
                 relative_path: rel_path.clone(),
                 offset,
                 max_bytes: max_bytes_u32,
-                lease_epoch,
-                policy_epoch,
-                capability_epoch,
+                lease_epoch: epochs.lease_epoch,
+                policy_epoch: epochs.policy_epoch,
+                capability_epoch: epochs.capability_epoch,
             })
             .await?;
 

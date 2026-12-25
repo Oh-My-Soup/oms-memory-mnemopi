@@ -16,11 +16,19 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     EpisodeId, MAX_EPISODE_ID_LEN, MAX_TOOL_OUTPUT_BYTES, MemoryRedactor, MemoryToolScopes,
-    assistant_noted_text, memory_edit_footprint, retain::MAX_CONTENT_BYTES, run_blocking_tool,
-    truncate_utf8_bytes, validate_text_field,
+    assistant_noted_text, memory_edit_footprint,
+    retain::{
+        BeliefInput, MAX_CONTENT_BYTES, ValidatedBeliefInput, belief_input_schema_json,
+        record_explicit_belief_tx, redact_belief_input, validate_belief_input,
+    },
+    run_blocking_tool, truncate_utf8_bytes, validate_text_field,
 };
 use crate::{
-    consolidate::{EpisodeUpdate, forget_episode_tx, invalidate_episode_tx, update_episode_tx},
+    beliefs::{BeliefAuthority, BeliefLedger, BeliefObserveOutcome},
+    consolidate::{
+        EpisodeContentUpdate, EpisodeUpdate, forget_episode_tx, invalidate_episode_tx,
+        strip_stale_content_metadata, update_episode_tx,
+    },
     db::{EXCHANGE_TIER, MnemopiError, MnemopiStore, get_episode_conn, now_unix_ms, scope_key},
 };
 
@@ -72,6 +80,8 @@ struct MemoryEditInput {
     #[serde(default)]
     importance: Option<f64>,
     #[serde(default)]
+    belief: Option<BeliefInput>,
+    #[serde(default)]
     reason: Option<String>,
     #[serde(default)]
     replacement_id: Option<EpisodeId>,
@@ -82,6 +92,7 @@ enum ValidatedEditOp {
     Update {
         content: Option<String>,
         importance: Option<f64>,
+        belief: Option<ValidatedBeliefInput>,
     },
     Forget,
     Invalidate {
@@ -151,23 +162,26 @@ impl MemoryEditTool {
     }
 }
 
+fn redact_raw_edit_input(mut input: MemoryEditInput, redactor: &MemoryRedactor) -> MemoryEditInput {
+    input.content = input.content.map(|content| redactor(&content));
+    input.reason = input.reason.map(|reason| redactor(&reason));
+    input.belief = input
+        .belief
+        .as_ref()
+        .map(|belief| redact_belief_input(belief, redactor));
+    input
+}
+
 fn validate_edit_input(
     input: MemoryEditInput,
-    redactor: &MemoryRedactor,
 ) -> Result<(EpisodeId, ValidatedEditOp, Option<String>), SdkError> {
-    let reason = match input.reason {
-        None => None,
-        Some(raw_reason) => {
-            let validated =
-                validate_text_field(&raw_reason, "memory_edit reason", MAX_REASON_BYTES)
-                    .map_err(SdkError::from)?;
-            let redacted = redactor(&validated);
-            Some(
-                validate_text_field(&redacted, "memory_edit reason", MAX_REASON_BYTES)
-                    .map_err(SdkError::from)?,
-            )
-        }
-    };
+    let reason = input
+        .reason
+        .map(|raw_reason| {
+            validate_text_field(&raw_reason, "memory_edit reason", MAX_REASON_BYTES)
+                .map_err(SdkError::from)
+        })
+        .transpose()?;
 
     let validated_op = match input.op {
         MemoryAuditAction::Update => {
@@ -176,19 +190,13 @@ fn validate_edit_input(
                     "memory_edit `replacement_id` is only valid for `invalidate`".to_owned(),
                 ));
             }
-            let new_content = match input.content {
-                None => None,
-                Some(raw_content) => {
-                    let validated =
-                        validate_text_field(&raw_content, "memory_edit content", MAX_CONTENT_BYTES)
-                            .map_err(SdkError::from)?;
-                    let redacted = redactor(&validated);
-                    Some(
-                        validate_text_field(&redacted, "memory_edit content", MAX_CONTENT_BYTES)
-                            .map_err(SdkError::from)?,
-                    )
-                }
-            };
+            let new_content = input
+                .content
+                .map(|raw_content| {
+                    validate_text_field(&raw_content, "memory_edit content", MAX_CONTENT_BYTES)
+                        .map_err(SdkError::from)
+                })
+                .transpose()?;
             let new_importance = match input.importance {
                 None => None,
                 Some(value) if !value.is_finite() || !(0.0..=1.0).contains(&value) => {
@@ -198,6 +206,16 @@ fn validate_edit_input(
                 }
                 Some(value) => Some(value),
             };
+            let new_belief = input
+                .belief
+                .as_ref()
+                .map(|raw_belief| validate_belief_input("memory_edit", raw_belief))
+                .transpose()?;
+            if new_belief.is_some() && new_content.is_none() {
+                return Err(SdkError::InvalidArgument(
+                    "memory_edit `belief` requires `content` on `update`".to_owned(),
+                ));
+            }
             if new_content.is_none() && new_importance.is_none() {
                 return Err(SdkError::InvalidArgument(
                     "memory_edit `update` requires `content` or `importance`".to_owned(),
@@ -206,6 +224,7 @@ fn validate_edit_input(
             ValidatedEditOp::Update {
                 content: new_content,
                 importance: new_importance,
+                belief: new_belief,
             }
         }
         MemoryAuditAction::Forget => {
@@ -217,6 +236,11 @@ fn validate_edit_input(
             if input.importance.is_some() {
                 return Err(SdkError::InvalidArgument(
                     "memory_edit `importance` is only valid for `update`".to_owned(),
+                ));
+            }
+            if input.belief.is_some() {
+                return Err(SdkError::InvalidArgument(
+                    "memory_edit `belief` is only valid for `update`".to_owned(),
                 ));
             }
             if input.replacement_id.is_some() {
@@ -235,6 +259,11 @@ fn validate_edit_input(
             if input.importance.is_some() {
                 return Err(SdkError::InvalidArgument(
                     "memory_edit `importance` is only valid for `update`".to_owned(),
+                ));
+            }
+            if input.belief.is_some() {
+                return Err(SdkError::InvalidArgument(
+                    "memory_edit `belief` is only valid for `update`".to_owned(),
                 ));
             }
             if let Some(replacement) = &input.replacement_id {
@@ -317,6 +346,7 @@ impl Tool for MemoryEditTool {
                         "maximum": 1.0,
                         "description": "Optional replacement importance in [0.0, 1.0] for `update`."
                     },
+                    "belief": belief_input_schema_json(),
                     "reason": {
                         "type": "string",
                         "minLength": 1,
@@ -358,7 +388,8 @@ impl Tool for MemoryEditTool {
                 SdkError::InvalidArgument(format!("invalid memory_edit arguments: {error}"))
             })?;
 
-        let (entry_id, validated_op, reason) = validate_edit_input(input, &self.redactor)?;
+        let redacted_input = redact_raw_edit_input(input, &self.redactor);
+        let (entry_id, validated_op, reason) = validate_edit_input(redacted_input)?;
         let action = validated_op.action();
 
         ctx.progress
@@ -424,32 +455,83 @@ impl Tool for MemoryEditTool {
                 replacement_id: validated_op.replacement_id(),
             };
 
+            let mut belief_outcome: Option<BeliefObserveOutcome> = None;
             let audit_trail_len = match validated_op {
                 ValidatedEditOp::Update {
                     content,
                     importance,
+                    belief,
                 } => {
                     if existing.invalidated {
                         return Err(SdkError::InvalidArgument(format!(
                             "cannot update invalidated memory entry `{entry_id}`"
                         )));
                     }
-                    let final_content = content.unwrap_or_else(|| existing.content.clone());
                     let final_importance = importance.unwrap_or(existing.importance);
-                    let (meta_map, audit_len) =
+                    let (mut meta_map, audit_len) =
                         append_audit_trail(existing.metadata.clone(), &audit_entry)
                             .map_err(SdkError::from)?;
+                    let content_changed = content
+                        .as_deref()
+                        .is_some_and(|updated| updated != existing.content);
+                    let recalled_text = content
+                        .as_deref()
+                        .filter(|_| content_changed)
+                        .map(assistant_noted_text);
+
+                    if content_changed {
+                        strip_stale_content_metadata(&mut meta_map);
+                    }
+                    if let Some(new_belief) = &belief {
+                        meta_map.insert(
+                            "belief_claim_key".to_owned(),
+                            serde_json::Value::String(new_belief.claim_key.clone()),
+                        );
+                    }
                     let new_metadata = serde_json::Value::Object(meta_map);
-                    let recalled_text = assistant_noted_text(&final_content);
+
+                    let content_update = if content_changed {
+                        content.as_deref().map(|new_content| EpisodeContentUpdate {
+                            new_content,
+                            new_embedding: None,
+                            recalled_text: recalled_text.as_deref(),
+                            belief_authority: BeliefAuthority::Inferred,
+                            explicit_belief_claim_key: belief
+                                .as_ref()
+                                .map(|item| item.claim_key.as_str()),
+                        })
+                    } else {
+                        None
+                    };
                     let update = EpisodeUpdate {
-                        new_content: &final_content,
+                        content: content_update,
                         new_importance: final_importance,
-                        new_embedding: None,
                         new_metadata: &new_metadata,
-                        recalled_text: Some(&recalled_text),
                         now_ms,
                     };
                     update_episode_tx(&tx, &existing, &update).map_err(SdkError::from)?;
+
+                    if let Some(new_belief) = &belief {
+                        if !content_changed {
+                            BeliefLedger::remove_episodes_tx(
+                                &tx,
+                                Some(&existing.scope_key),
+                                std::slice::from_ref(&existing.id),
+                            )
+                            .map_err(SdkError::from)?;
+                        }
+                        let outcome = record_explicit_belief_tx(
+                            &tx,
+                            &existing.scope_key,
+                            &existing.id,
+                            now_ms,
+                            new_belief,
+                            BeliefAuthority::Inferred,
+                            String::new(),
+                        )
+                        .map_err(SdkError::from)?;
+                        belief_outcome = Some(outcome);
+                    }
                     audit_len
                 }
                 ValidatedEditOp::Forget => {
@@ -541,6 +623,7 @@ impl Tool for MemoryEditTool {
                     "invalidated": updated.as_ref().is_some_and(|ep| ep.invalidated),
                     "importance": updated.as_ref().map(|ep| ep.importance),
                     "content_digest": updated.as_ref().map(|ep| ep.content_digest.as_hex()),
+                    "belief": belief_outcome,
                 }),
                 is_error: false,
                 artifacts: Vec::new(),
