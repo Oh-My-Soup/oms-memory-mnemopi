@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use oms_contracts::SessionId;
-use rusqlite::{Connection, named_params};
+use rusqlite::{Connection, named_params, params};
 
 use super::{
     DEFAULT_TEMPORAL_DECAY_DAYS, GRAPH_VOICE_MAX_DEPTH, GRAPH_VOICE_MAX_FRONTIER, PolyphonicVoice,
@@ -88,6 +88,88 @@ fn is_stop_word(word: &str) -> bool {
     STOP_WORDS.binary_search(&word).is_ok()
 }
 
+/// Build a safe quoted FTS5 `OR` query string from raw user text, returning `(fts_query, has_content_words)`.
+fn build_safe_fts_query(query: &str) -> Option<(String, bool)> {
+    let mut tokens = tokenize_words(query);
+    let has_content_words = tokens
+        .iter()
+        .any(|tok| tok.len() >= 2 && !is_stop_word(tok));
+    if has_content_words {
+        tokens.retain(|tok| !is_stop_word(tok));
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut unique_terms = BTreeSet::new();
+    let mut clauses = Vec::new();
+    for tok in tokens {
+        if tok.len() >= 2 && unique_terms.insert(tok.clone()) {
+            let escaped = tok.replace('"', "\"\"");
+            clauses.push(format!("\"{escaped}\""));
+            if clauses.len() == FTS_MAX_QUERY_TERMS {
+                break;
+            }
+        }
+    }
+    if clauses.is_empty() {
+        None
+    } else {
+        Some((clauses.join(" OR "), has_content_words))
+    }
+}
+
+/// Query raw SQLite FTS5 `bm25(fts_episodes)` scores (lower/more-negative = better match)
+/// for active episodes in `scope_key`, used by the hybrid dense+lexical reranker.
+pub(super) fn fts_bm25_scores(
+    conn: &Connection,
+    scope_key: &str,
+    query: &str,
+    include_exchanges: bool,
+    exclude_session: Option<SessionId>,
+    limit: usize,
+) -> Result<BTreeMap<String, f64>, MnemopiError> {
+    let Some((fts_query, has_content_words)) = build_safe_fts_query(query) else {
+        return Ok(BTreeMap::new());
+    };
+    let cap = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+    let excluded_id = exclude_session
+        .map(|session_id| u64_to_i64(session_id.as_u64(), "session_id"))
+        .transpose()?;
+    let mut stmt = conn.prepare(
+        "SELECT e.id, bm25(fts_episodes) AS bm25_rank
+         FROM fts_episodes
+         JOIN episodic_memory e ON e.id = fts_episodes.episode_id
+         WHERE fts_episodes MATCH ?1
+           AND e.scope_key = ?2
+           AND e.forgotten = 0
+           AND e.invalidated = 0
+           AND (e.tier != ?3
+                OR (?4 AND (?5 IS NULL
+                            OR json_extract(e.metadata_json, '$.session_id') IS NOT ?5)))
+         ORDER BY bm25_rank ASC, e.id ASC
+         LIMIT ?6",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            fts_query,
+            scope_key,
+            EXCHANGE_TIER,
+            include_exchanges && has_content_words,
+            excluded_id,
+            cap
+        ],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)),
+    )?;
+    let mut scores = BTreeMap::new();
+    for row in rows {
+        let (episode_id, raw_bm25) = row?;
+        if raw_bm25.is_finite() {
+            scores.insert(episode_id, raw_bm25);
+        }
+    }
+    Ok(scores)
+}
+
 /// Voice 1: SQLite FTS5 BM25 retrieval over `fts_episodes`.
 pub fn fts_voice(
     conn: &Connection,
@@ -129,34 +211,9 @@ pub(super) fn fts_voice_filtered(
     include_exchanges: bool,
     filter: &SqlRecallFilter,
 ) -> Result<FtsMatches, MnemopiError> {
-    let mut tokens = tokenize_words(query);
-    // Common words match almost every exchange. A query of nothing else searches only the memories
-    // that were stored on purpose.
-    let has_content_words = tokens
-        .iter()
-        .any(|tok| tok.len() >= 2 && !is_stop_word(tok));
-    if has_content_words {
-        tokens.retain(|tok| !is_stop_word(tok));
-    }
-    if tokens.is_empty() {
+    let Some((fts_query, has_content_words)) = build_safe_fts_query(query) else {
         return Ok(FtsMatches::default());
-    }
-    // Quote every token so punctuation/FTS operators never trigger FTS5 syntax errors.
-    let mut unique_terms = BTreeSet::new();
-    let mut clauses = Vec::new();
-    for tok in tokens {
-        if tok.len() >= 2 && unique_terms.insert(tok.clone()) {
-            let escaped = tok.replace('"', "\"\"");
-            clauses.push(format!("\"{escaped}\""));
-            if clauses.len() == FTS_MAX_QUERY_TERMS {
-                break;
-            }
-        }
-    }
-    if clauses.is_empty() {
-        return Ok(FtsMatches::default());
-    }
-    let fts_query = clauses.join(" OR ");
+    };
 
     let mut stmt = conn.prepare(concat!(
         "SELECT e.id, e.tier = :exchange_tier, bm25(fts_episodes) AS bm25_rank

@@ -433,10 +433,34 @@ pub fn polyphonic_recall(
     )
 }
 
-/// [`polyphonic_recall`] parameterized by exchange allowance and pre-selection [`RecallFilter`]
-/// pushed into every voice query before `VOICE_MAX_RESULTS` and MMR selection.
-pub(crate) fn recall_with_exchanges_filtered(
-    conn: &mut Connection,
+/// Query raw SQLite FTS5 `bm25(fts_episodes)` scores for active episodes in `scope_key`.
+pub(crate) fn fts_bm25_scores(
+    conn: &Connection,
+    scope_key: &str,
+    query: &str,
+    include_exchanges: bool,
+    exclude_session: Option<SessionId>,
+    limit: usize,
+) -> Result<BTreeMap<String, f64>, MnemopiError> {
+    voices::fts_bm25_scores(
+        conn,
+        scope_key,
+        query,
+        include_exchanges,
+        exclude_session,
+        limit,
+    )
+}
+
+/// Execute the 5-voice retrieval, pre-selection [`RecallFilter`], RRF fusion, belief projection,
+/// and Wilson reward scoring stages of [`polyphonic_recall`] without applying MMR truncation or
+/// mutating access counts.
+///
+/// Used by [`recall_with_exchanges_filtered`] and scoped hybrid recall so polyphonic and
+/// dense+lexical signals can be fused before a single unified MMR diversity pass and single
+/// access-stat update.
+pub(crate) fn polyphonic_recall_candidates(
+    conn: &Connection,
     scope_key: &str,
     query: &str,
     options: &RecallOptions,
@@ -571,6 +595,28 @@ pub(crate) fn recall_with_exchanges_filtered(
             .total_cmp(&lhs.score)
             .then_with(|| lhs.episode.id.cmp(&rhs.episode.id))
     });
+    Ok(hydrated)
+}
+
+/// [`polyphonic_recall`] parameterized by exchange allowance and pre-selection [`RecallFilter`]
+/// pushed into every voice query before `VOICE_MAX_RESULTS` and MMR selection.
+pub(crate) fn recall_with_exchanges_filtered(
+    conn: &mut Connection,
+    scope_key: &str,
+    query: &str,
+    options: &RecallOptions,
+    exchanges: Exchanges,
+    filter: &RecallFilter,
+) -> Result<Vec<RecallHit>, MnemopiError> {
+    if options.top_k == 0 {
+        return Ok(Vec::new());
+    }
+    let now_ms = options.now_ms.unwrap_or_else(now_unix_ms);
+    let hydrated =
+        polyphonic_recall_candidates(conn, scope_key, query, options, exchanges, filter)?;
+    if hydrated.is_empty() {
+        return Ok(Vec::new());
+    }
 
     let with_words: Vec<(RecallHit, BTreeSet<String>)> = hydrated
         .into_iter()
@@ -605,7 +651,7 @@ pub(crate) fn recall_with_exchanges_filtered(
 
 /// Record when the episodes of `hits` were recalled, and how often. One transaction, because each
 /// one waits for the disk, and for other processes that write.
-fn record_access(
+pub(crate) fn record_access(
     conn: &mut Connection,
     hits: &[RecallHit],
     now_ms: i64,

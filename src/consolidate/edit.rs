@@ -16,9 +16,9 @@ use super::{
 use crate::{
     beliefs::{BeliefAuthority, BeliefLedger, BeliefObservation, BeliefObserveOutcome},
     db::{
-        DEFAULT_EMBEDDING_DIM, Episode, MnemopiError, canonical_text, encode_binary_sign_vector,
-        encode_f32_blob, hash_ngram_embed, insert_fact_conn, insert_triple_conn,
-        merge_fts_index_tx, normalize_vector, sanitize_finite_f64, u64_to_i64,
+        DEFAULT_EMBEDDING_DIM, EmbeddingFingerprint, Episode, MnemopiError, canonical_text,
+        encode_binary_sign_vector, encode_f32_blob, hash_ngram_embed, insert_fact_conn,
+        insert_triple_conn, merge_fts_index_tx, normalize_vector, sanitize_finite_f64, u64_to_i64,
     },
 };
 
@@ -345,13 +345,25 @@ pub(crate) fn update_episode_tx(
     }
 
     let content_changed = content_update.new_content != existing.content;
-    let emb = match content_update.new_embedding {
-        Some(vector) => normalize_vector(vector)
-            .unwrap_or_else(|| hash_ngram_embed(content_update.new_content, DEFAULT_EMBEDDING_DIM)),
-        None => hash_ngram_embed(content_update.new_content, DEFAULT_EMBEDDING_DIM),
+    let (emb, fp) = match content_update.new_embedding {
+        Some(vector) => match normalize_vector(vector) {
+            Some(normalized) => {
+                let fp = EmbeddingFingerprint::external(normalized.len());
+                (normalized, fp)
+            }
+            None => (
+                hash_ngram_embed(content_update.new_content, DEFAULT_EMBEDDING_DIM),
+                EmbeddingFingerprint::hash_ngram(DEFAULT_EMBEDDING_DIM),
+            ),
+        },
+        None => (
+            hash_ngram_embed(content_update.new_content, DEFAULT_EMBEDDING_DIM),
+            EmbeddingFingerprint::hash_ngram(DEFAULT_EMBEDDING_DIM),
+        ),
     };
     let emb_blob = encode_f32_blob(&emb);
     let bin_vec = encode_binary_sign_vector(&emb);
+    let emb_dim_i64 = i64::try_from(fp.dimensions).unwrap_or(0);
     let new_content_digest = ContentDigest::sha256_of(content_update.new_content.as_bytes());
     // Text that stays keeps its blob, which can name the origin of the text.
     let new_blob_ref = if content_changed {
@@ -366,8 +378,10 @@ pub(crate) fn update_episode_tx(
     tx.execute(
         "UPDATE episodic_memory
          SET content = ?1, importance = ?2, embedding_blob = ?3, binary_vec = ?4,
-             content_digest = ?5, blob_ref = ?6, last_accessed_ms = ?7, metadata_json = ?8
-         WHERE id = ?9",
+             content_digest = ?5, blob_ref = ?6, last_accessed_ms = ?7, metadata_json = ?8,
+             embedding_provider = ?9, embedding_model = ?10,
+             embedding_dim = ?11, embedding_fingerprint = ?12
+         WHERE id = ?13",
         params![
             content_update.new_content,
             safe_importance,
@@ -377,6 +391,10 @@ pub(crate) fn update_episode_tx(
             new_blob_ref.as_str(),
             now_i64,
             meta_json,
+            fp.provider_id,
+            fp.model_id,
+            emb_dim_i64,
+            fp.fingerprint_sha256,
             existing.id,
         ],
     )?;

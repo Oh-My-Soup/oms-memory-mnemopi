@@ -13,11 +13,11 @@ slot = "memory"
 version_range = "^0.1.0"
 protocol_range = "^0.1.0"
 negotiated_features = [
-    "polyphonic_recall",
     "belief_ledger",
-    "reward_wilson_rerank",
-    "mmr_diversity",
     "fts5_bm25",
+    "mmr_diversity",
+    "polyphonic_recall",
+    "reward_wilson_rerank",
     "scope_deletion",
 ]
 

@@ -1,5 +1,5 @@
 //! `oms-memory-mnemopi` — Pure-Rust Mnemopi cognitive memory backend for OMS v2
-//! (RFC-0001 v5 §4.4 Slot 2, §7 Phase 2).
+//! (RFC-0001 §4.4 Slot 2).
 //!
 //! # Key Capabilities
 //! - SQLite WAL + FTS5 (`porter unicode61`) persistent & in-memory storage (`db`)
@@ -19,6 +19,9 @@
 pub mod beliefs;
 pub mod consolidate;
 pub mod db;
+pub mod embeddings;
+pub mod lifecycle;
+pub mod maintenance;
 pub mod recall;
 pub mod rewards;
 pub mod tools;
@@ -37,11 +40,34 @@ pub use consolidate::{
     retain_working,
 };
 pub use db::{
-    DEFAULT_EMBEDDING_DIM, Episode, FactRecord, MnemopiError, MnemopiStore, NewEpisodeInput,
-    ScopeTableCounts, TripleRecord, WorkingMemoryItem, binary_hamming_similarity, canonical_text,
-    cosine_similarity, decode_f32_blob, encode_binary_sign_vector, encode_f32_blob,
-    extract_retention_payload_text, hash_ngram_embed, normalize_vector, sanitize_memory_placement,
-    scope_key, tokenize_words,
+    DEFAULT_EMBEDDING_DIM, EmbeddingFingerprint, Episode, FactRecord, HASH_NGRAM_PROVIDER_ID,
+    MnemopiError, MnemopiStore, NewEpisodeInput, ScopeTableCounts, TripleRecord, WorkingMemoryItem,
+    binary_hamming_similarity, canonical_text, cosine_similarity, decode_f32_blob,
+    encode_binary_sign_vector, encode_f32_blob, extract_retention_payload_text, hash_ngram_embed,
+    normalize_vector, sanitize_memory_placement, scope_key, tokenize_words,
+};
+pub use embeddings::{
+    DEFAULT_EMBEDDING_BATCH_SIZE, DEFAULT_EMBEDDING_TIMEOUT_MS, DEFAULT_HYBRID_DENSE_WEIGHT,
+    DEFAULT_HYBRID_LEXICAL_WEIGHT, DEFAULT_LOCAL_DENSE_DIM, EmbeddingProvider,
+    HashNgramEmbeddingProvider, HybridRecallHit, HybridRerankConfig, HybridScoreInput,
+    HybridScoredItem, LocalDaemonEmbeddingConfig, LocalDaemonEmbeddingRunner,
+    LocalDenseEmbeddingProvider, LocalEmbeddingRunner, MAX_CORPUS_FIT_DOCS,
+    MAX_EMBEDDING_BATCH_SIZE, MAX_EMBEDDING_DIMENSIONS, MAX_EMBEDDING_INPUT_BYTES,
+    MAX_EMBEDDING_TIMEOUT_MS, MAX_IDF_VOCAB_TERMS, MIN_EMBEDDING_TIMEOUT_MS, MIN_LOCAL_DENSE_DIM,
+    OpenAiCompatibleEmbeddingProvider, OpenAiEmbeddingConfig, TfIdfDenseProjector,
+    clip_embedding_input, hybrid_dense_lexical_recall, hybrid_rerank_scores, normalize_fts5_bm25,
+    register_embedding_secret, resolve_embeddings_endpoint, validate_and_normalize_embedding,
+};
+pub use lifecycle::{
+    MAX_HOOK_BELIEFS, MAX_HOOK_EPISODE_IDS, MemoryVisibilityScope, ScopedRecallHit,
+    ScopedRecallOptions, ScopedRecallResult, ToolOutcomeHookInput, ToolOutcomeReport,
+    TurnBeliefClaim, TurnCompletedHookInput, TurnCompletedOutcome,
+};
+pub use maintenance::{
+    DEFAULT_VIEW_LIMIT, EmbeddingRebuildReport, MAX_DIAGNOSE_ISSUES, MAX_MAINTENANCE_OUTPUT_BYTES,
+    MAX_QUEUE_SCOPES, MAX_VIEW_BELIEFS, MAX_VIEW_LIMIT, MemoryClearReport, MemoryMaintenanceOp,
+    MemoryMaintenanceResult, MemoryQueueStatus, MemorySyncReport, MemoryViewEntry,
+    MemoryViewReport, MnemopiDiagnosticsReport, MnemopiStatsReport, RebuildEmbeddingsOptions,
 };
 use oms_contracts::{
     ArtifactDigest, BlobRef, BranchId, ExecutionContextScope, IdempotencyKey, ModuleId,
@@ -100,6 +126,7 @@ pub struct MnemopiMemorySystem {
     identity: ModuleIdentity,
     trust_class: TrustClass,
     default_recall_options: RecallOptions,
+    embedding_provider: Arc<dyn EmbeddingProvider>,
 }
 
 impl std::fmt::Debug for MnemopiMemorySystem {
@@ -107,6 +134,7 @@ impl std::fmt::Debug for MnemopiMemorySystem {
         f.debug_struct("MnemopiMemorySystem")
             .field("module_id", &self.identity.module_id)
             .field("trust_class", &self.trust_class)
+            .field("embedding_provider", &self.embedding_provider.provider_id())
             .finish_non_exhaustive()
     }
 }
@@ -152,6 +180,7 @@ impl MnemopiMemorySystem {
             identity,
             trust_class,
             default_recall_options: RecallOptions::default(),
+            embedding_provider: Arc::new(HashNgramEmbeddingProvider::default()),
         })
     }
 
@@ -174,6 +203,7 @@ impl MnemopiMemorySystem {
             identity,
             trust_class,
             default_recall_options: RecallOptions::default(),
+            embedding_provider: Arc::new(HashNgramEmbeddingProvider::default()),
         })
     }
 
@@ -181,6 +211,60 @@ impl MnemopiMemorySystem {
     pub fn with_default_recall_options(mut self, options: RecallOptions) -> Self {
         self.default_recall_options = options;
         self
+    }
+
+    /// Attach a pluggable dense [`EmbeddingProvider`] (e.g. [`OpenAiCompatibleEmbeddingProvider`]
+    /// or [`LocalDenseEmbeddingProvider`]) used by turn hooks, scoped/hybrid recall, and
+    /// [`Self::rebuild_embeddings`].
+    pub fn with_embedding_provider(mut self, provider: Arc<dyn EmbeddingProvider>) -> Self {
+        self.embedding_provider = provider;
+        self
+    }
+
+    /// Borrow the active [`EmbeddingProvider`].
+    pub fn embedding_provider(&self) -> &Arc<dyn EmbeddingProvider> {
+        &self.embedding_provider
+    }
+
+    /// Insert an episode embedded with the active [`EmbeddingProvider`], persisting its vector
+    /// and [`EmbeddingFingerprint`] in SQLite.
+    pub async fn insert_episode_embedded(
+        &self,
+        mut input: NewEpisodeInput,
+    ) -> Result<Episode, MnemopiError> {
+        if input.scope_key.trim().is_empty() {
+            return Err(MnemopiError::InvalidArgument(
+                "scope_key must not be empty".to_owned(),
+            ));
+        }
+        if input.content.trim().is_empty() {
+            return Err(MnemopiError::InvalidArgument(
+                "episode content must not be empty".to_owned(),
+            ));
+        }
+        let (vector, fingerprint) = if let Some(explicit) = input.embedding.take() {
+            let normalized = normalize_vector(&explicit).ok_or_else(|| {
+                MnemopiError::InvalidArgument(
+                    "explicit episode embedding must be non-empty, finite, and non-zero".to_owned(),
+                )
+            })?;
+            let fp = EmbeddingFingerprint::external(normalized.len());
+            (normalized, fp)
+        } else {
+            let vec = self.embedding_provider.embed_one(&input.content).await?;
+            let normalized =
+                validate_and_normalize_embedding(&vec, self.embedding_provider.dimensions())?;
+            (normalized, self.embedding_provider.fingerprint())
+        };
+        input.embedding = Some(vector);
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || {
+            store.insert_episode_with_fingerprint(input, &fingerprint)
+        })
+        .await
+        .map_err(|error| {
+            MnemopiError::Internal(format!("insert_episode_embedded task failed: {error}"))
+        })?
     }
 
     /// Borrow the underlying [`MnemopiStore`].
@@ -389,10 +473,13 @@ impl MnemopiMemorySystem {
         _branch_id: BranchId,
         query: &str,
         scope: &ExecutionContextScope,
+        query_embedding: Option<Vec<f32>>,
     ) -> Result<Vec<PromptContribution>, SdkError> {
         let skey = scope_key(scope);
         let options = RecallOptions {
             exclude_session: Some(session_id),
+            query_embedding: query_embedding
+                .or_else(|| self.default_recall_options.query_embedding.clone()),
             ..self.default_recall_options.clone()
         };
         let hits = {
@@ -453,11 +540,29 @@ impl MemorySystem for MnemopiMemorySystem {
         query: &str,
         scope: &ExecutionContextScope,
     ) -> Result<Vec<PromptContribution>, SdkError> {
+        let uses_default_hash_ngram = self.embedding_provider.provider_id()
+            == HASH_NGRAM_PROVIDER_ID
+            && self.embedding_provider.dimensions() == DEFAULT_EMBEDDING_DIM;
+        let query_embedding = if self.default_recall_options.query_embedding.is_none()
+            && !uses_default_hash_ngram
+            && !query.trim().is_empty()
+        {
+            self.embedding_provider
+                .embed_one(query)
+                .await
+                .ok()
+                .and_then(|vec| {
+                    validate_and_normalize_embedding(&vec, self.embedding_provider.dimensions())
+                        .ok()
+                })
+        } else {
+            None
+        };
         let mem = self.clone();
         let query = query.to_owned();
         let scope = scope.clone();
         tokio::task::spawn_blocking(move || {
-            mem.retrieve_contributions_sync(session_id, branch_id, &query, &scope)
+            mem.retrieve_contributions_sync(session_id, branch_id, &query, &scope, query_embedding)
         })
         .await
         .map_err(|error| SdkError::Internal(format!("mnemopi recall task failed: {error}")))?

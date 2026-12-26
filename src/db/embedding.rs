@@ -1,5 +1,6 @@
-//! Local hash-ngram embeddings, vector math and vector encoding.
+//! Local hash-ngram embeddings, vector math, embedding fingerprints, and vector encoding.
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::text::tokenize_words;
@@ -7,29 +8,86 @@ use super::text::tokenize_words;
 /// Default dimension for deterministic local hash-ngram embeddings.
 pub const DEFAULT_EMBEDDING_DIM: usize = 128;
 
+/// Stable provider identifier for the deterministic hash-ngram embedding fallback.
+pub const HASH_NGRAM_PROVIDER_ID: &str = "hash-ngram:v1";
+
+/// Deterministic identity of an embedding provider, model, and vector dimensionality.
+///
+/// Persisted in SQLite (`embedding_metadata` and `episodic_memory`) so switching embedding
+/// providers, models, or vector dimensions cleanly detects stale vectors and triggers
+/// re-indexing (`rebuild_embeddings`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EmbeddingFingerprint {
+    pub provider_id: String,
+    pub model_id: String,
+    pub dimensions: usize,
+    pub fingerprint_sha256: String,
+}
+
+impl EmbeddingFingerprint {
+    /// Construct an [`EmbeddingFingerprint`] with a platform-independent SHA-256 digest over
+    /// `(provider_id, model_id, dimensions)`.
+    pub fn new(
+        provider_id: impl Into<String>,
+        model_id: impl Into<String>,
+        dimensions: usize,
+    ) -> Self {
+        let provider_id = provider_id.into();
+        let model_id = model_id.into();
+        let dim_u64 = u64::try_from(dimensions).unwrap_or(u64::MAX);
+        let mut hasher = Sha256::new();
+        hasher.update(provider_id.as_bytes());
+        hasher.update(b"\x00");
+        hasher.update(model_id.as_bytes());
+        hasher.update(b"\x00");
+        hasher.update(dim_u64.to_le_bytes());
+        let fingerprint_sha256 = hex::encode(hasher.finalize());
+        Self {
+            provider_id,
+            model_id,
+            dimensions,
+            fingerprint_sha256,
+        }
+    }
+
+    /// Fingerprint for the built-in deterministic hash-ngram embedder at `dimensions`.
+    pub fn hash_ngram(dimensions: usize) -> Self {
+        Self::new(
+            HASH_NGRAM_PROVIDER_ID,
+            format!("hash-ngram-{dimensions}"),
+            dimensions,
+        )
+    }
+
+    /// Fingerprint for caller-supplied external vectors without a named provider.
+    pub fn external(dimensions: usize) -> Self {
+        Self::new("external", format!("external-{dimensions}"), dimensions)
+    }
+}
+
 /// Deterministic local hash-ngram embedder fallback (feature hashing via SHA-256).
 ///
 /// Produces an L2-normalized dense `Vec<f32>` of length `dim` using word unigrams,
-/// word bigrams, and character 3-grams. Identical inputs always yield identical vectors
-/// across runs and platforms.
+/// word bigrams, and character 3-grams, falling back to a raw-byte projection for
+/// non-whitespace inputs without alphanumeric word tokens (such as emoji, symbols,
+/// or punctuation) and a deterministic unit-basis vector if signed bucket collisions
+/// cancel every coordinate to `0.0`. Empty or whitespace-only inputs return a zero
+/// vector of length `dim`. Identical inputs always yield identical vectors across
+/// runs and platforms.
 pub fn hash_ngram_embed(text: &str, dim: usize) -> Vec<f32> {
     if dim == 0 {
         return Vec::new();
     }
-    let mut vec = vec![0.0_f32; dim];
-    let tokens = tokenize_words(text);
-    if tokens.is_empty() {
-        return vec;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return vec![0.0_f32; dim];
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "both indices are reduced modulo dim, the length of the projected vector"
-    )]
-    let project = |vec: &mut [f32], prefix: &[u8], feature: &str, weight: f32| {
+    let mut vec = vec![0.0_f32; dim];
+    let project = |vec: &mut [f32], prefix: &[u8], feature: &[u8], weight: f32| {
         let mut hasher = Sha256::new();
         hasher.update(prefix);
-        hasher.update(feature.as_bytes());
+        hasher.update(feature);
         let [d0, d1, d2, d3, first_sign, d5, d6, d7, d8, second_sign, ..] =
             <[u8; 32]>::from(hasher.finalize());
         // Two independent signed projections reduce hash collisions cleanly.
@@ -39,7 +97,9 @@ pub fn hash_ngram_embed(text: &str, dim: usize) -> Vec<f32> {
         } else {
             -1.0_f32
         };
-        vec[idx1] += sign1 * weight;
+        if let Some(slot) = vec.get_mut(idx1) {
+            *slot += sign1 * weight;
+        }
 
         let idx2 = u32::from_le_bytes([d5, d6, d7, d8]) as usize % dim;
         let sign2 = if (second_sign & 1) == 0 {
@@ -47,25 +107,56 @@ pub fn hash_ngram_embed(text: &str, dim: usize) -> Vec<f32> {
         } else {
             -1.0_f32
         };
-        vec[idx2] += sign2 * (weight * 0.5);
+        if let Some(slot) = vec.get_mut(idx2) {
+            *slot += sign2 * (weight * 0.5);
+        }
     };
 
-    for (i, tok) in tokens.iter().enumerate() {
-        project(&mut vec, b"w1:", tok, 2.0);
-        if let Some(next) = tokens.get(i + 1) {
-            let bigram = format!("{tok} {next}");
-            project(&mut vec, b"w2:", &bigram, 1.5);
-        }
-        let chars: Vec<char> = tok.chars().collect();
-        if chars.len() >= 3 {
-            for win in chars.windows(3) {
-                let tri: String = win.iter().collect();
-                project(&mut vec, b"c3:", &tri, 0.75);
+    let tokens = tokenize_words(text);
+    if tokens.is_empty() {
+        project(&mut vec, b"raw:", trimmed.as_bytes(), 1.0);
+    } else {
+        for (i, tok) in tokens.iter().enumerate() {
+            project(&mut vec, b"w1:", tok.as_bytes(), 2.0);
+            if let Some(next) = tokens.get(i + 1) {
+                let bigram = format!("{tok} {next}");
+                project(&mut vec, b"w2:", bigram.as_bytes(), 1.5);
+            }
+            let chars: Vec<char> = tok.chars().collect();
+            if chars.len() >= 3 {
+                for win in chars.windows(3) {
+                    let tri: String = win.iter().collect();
+                    project(&mut vec, b"c3:", tri.as_bytes(), 0.75);
+                }
             }
         }
     }
 
-    normalize_vector(&vec).unwrap_or(vec)
+    normalize_vector(&vec).unwrap_or_else(|| deterministic_unit_vector(trimmed, dim))
+}
+
+/// Deterministic non-zero unit-basis fallback vector of length `dim` derived from
+/// `SHA-256(b"unit:" || trimmed.as_bytes())`. Guarantees L2 norm `1.0` whenever `dim > 0`,
+/// even if signed feature-hashing bucket collisions cancel every coordinate to `0.0`.
+pub(crate) fn deterministic_unit_vector(trimmed: &str, dim: usize) -> Vec<f32> {
+    if dim == 0 {
+        return Vec::new();
+    }
+    let mut unit = vec![0.0_f32; dim];
+    let mut hasher = Sha256::new();
+    hasher.update(b"unit:");
+    hasher.update(trimmed.as_bytes());
+    let [d0, d1, d2, d3, sign_byte, ..] = <[u8; 32]>::from(hasher.finalize());
+    let idx = (u32::from_le_bytes([d0, d1, d2, d3]) as usize) % dim;
+    let sign = if (sign_byte & 1) == 0 {
+        1.0_f32
+    } else {
+        -1.0_f32
+    };
+    if let Some(slot) = unit.get_mut(idx) {
+        *slot = sign;
+    }
+    unit
 }
 
 /// L2-normalize an `f32` embedding vector. Returns `None` if empty, non-finite, or zero norm.
@@ -169,4 +260,132 @@ pub fn binary_hamming_similarity(lhs: &[u8], rhs: &[u8], bits: usize) -> Option<
     }
     let capped = (diff_bits as usize).min(bits);
     Some(1.0 - (capped as f64) / (bits as f64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn l2_norm(vec: &[f32]) -> f64 {
+        vec.iter()
+            .map(|&value| f64::from(value) * f64::from(value))
+            .sum::<f64>()
+            .sqrt()
+    }
+
+    fn raw_single_dim_projection_sum(text: &str) -> f32 {
+        let project_scalar = |prefix: &[u8], feature: &[u8], weight: f32| -> f32 {
+            let mut hasher = Sha256::new();
+            hasher.update(prefix);
+            hasher.update(feature);
+            let [_, _, _, _, first_sign, _, _, _, _, second_sign, ..] =
+                <[u8; 32]>::from(hasher.finalize());
+            let sign1 = if (first_sign & 1) == 0 {
+                1.0_f32
+            } else {
+                -1.0_f32
+            };
+            let sign2 = if (second_sign & 1) == 0 {
+                1.0_f32
+            } else {
+                -1.0_f32
+            };
+            sign1 * weight + sign2 * (weight * 0.5)
+        };
+
+        let mut total = 0.0_f32;
+        let tokens = tokenize_words(text);
+        if tokens.is_empty() {
+            total += project_scalar(b"raw:", text.trim().as_bytes(), 1.0);
+        } else {
+            for (idx, tok) in tokens.iter().enumerate() {
+                total += project_scalar(b"w1:", tok.as_bytes(), 2.0);
+                if let Some(next) = tokens.get(idx + 1) {
+                    let bigram = format!("{tok} {next}");
+                    total += project_scalar(b"w2:", bigram.as_bytes(), 1.5);
+                }
+                let chars: Vec<char> = tok.chars().collect();
+                if chars.len() >= 3 {
+                    for win in chars.windows(3) {
+                        let tri: String = win.iter().collect();
+                        total += project_scalar(b"c3:", tri.as_bytes(), 0.75);
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn hash_ngram_embed_produces_unit_vectors_for_symbol_and_emoji_inputs() {
+        let samples = ["👍", "...", "???", ":)", "{}", "🎉🔥", "!@#$%^&*()"];
+        for sample in samples {
+            let vec = hash_ngram_embed(sample, DEFAULT_EMBEDDING_DIM);
+            assert_eq!(vec.len(), DEFAULT_EMBEDDING_DIM);
+            assert!(vec.iter().all(|value| value.is_finite()));
+            let norm = l2_norm(&vec);
+            assert!(
+                (norm - 1.0).abs() < 1e-5,
+                "expected unit L2 norm for `{sample}`, got {norm}"
+            );
+            assert_eq!(
+                vec,
+                hash_ngram_embed(sample, DEFAULT_EMBEDDING_DIM),
+                "embedding must be deterministic for `{sample}`"
+            );
+        }
+
+        assert_eq!(
+            hash_ngram_embed("👍", DEFAULT_EMBEDDING_DIM),
+            hash_ngram_embed("  👍\n\t ", DEFAULT_EMBEDDING_DIM),
+            "surrounding whitespace must not alter symbol fallback embedding"
+        );
+        assert_ne!(
+            hash_ngram_embed("👍", DEFAULT_EMBEDDING_DIM),
+            hash_ngram_embed("...", DEFAULT_EMBEDDING_DIM),
+            "distinct symbol inputs should produce distinct fallback vectors"
+        );
+
+        assert_eq!(
+            hash_ngram_embed("", DEFAULT_EMBEDDING_DIM),
+            vec![0.0_f32; DEFAULT_EMBEDDING_DIM]
+        );
+        assert_eq!(
+            hash_ngram_embed("   \n\t  ", DEFAULT_EMBEDDING_DIM),
+            vec![0.0_f32; DEFAULT_EMBEDDING_DIM]
+        );
+        assert_eq!(hash_ngram_embed("👍", 0), Vec::<f32>::new());
+    }
+
+    #[test]
+    fn hash_ngram_embed_recovers_with_unit_vector_when_signed_buckets_cancel_to_zero() {
+        let letters = [
+            "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
+        ];
+        let mut cancelled_sample = None;
+        'search: for first in letters {
+            for second in letters {
+                for third in letters {
+                    let candidate = format!("{first} {second} {third}");
+                    if raw_single_dim_projection_sum(&candidate) == 0.0_f32 {
+                        cancelled_sample = Some(candidate);
+                        break 'search;
+                    }
+                }
+            }
+        }
+        let sample = cancelled_sample.expect("must find a real cancelling single-dim sample");
+        let embedded = hash_ngram_embed(&sample, 1);
+        assert_eq!(embedded.len(), 1);
+        assert_eq!(
+            embedded,
+            deterministic_unit_vector(sample.trim(), 1),
+            "cancelled projection must fall back to deterministic unit-basis vector"
+        );
+        assert!(
+            (l2_norm(&embedded) - 1.0).abs() < 1e-6,
+            "fallback vector must have exact unit L2 norm"
+        );
+        assert_eq!(deterministic_unit_vector(&sample, 0), Vec::<f32>::new());
+    }
 }

@@ -14,6 +14,7 @@ use oms_contracts::{ConflictFootprint, ExecutionContextScope, ResourceHandleId};
 use oms_sdk::{SdkError, Tool};
 use serde::{Deserialize, Deserializer, Serialize};
 
+pub(crate) use self::retain::MAX_CONTENT_BYTES;
 pub use self::{
     edit::{MEMORY_EDIT_TOOL_ID, MemoryAuditAction, MemoryAuditEntry, MemoryEditTool},
     recall::{MEMORY_RECALL_TOOL_ID, MemoryRecallTool},
