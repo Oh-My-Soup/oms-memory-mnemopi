@@ -71,6 +71,77 @@ fn file_backed_store_is_private_and_refuses_symlinks() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
+fn check_hash_recall(
+    mem: &MnemopiMemorySystem,
+    scope: &ExecutionContextScope,
+) -> Result<(), MnemopiError> {
+    let hits = mem.recall(
+        scope,
+        "zeppelin landing",
+        &RecallOptions {
+            min_vector_cosine: 0.99,
+            now_ms: Some(100),
+            ..RecallOptions::default()
+        },
+    )?;
+    let vector_ids: Vec<_> = hits
+        .iter()
+        .filter(|hit| hit.voice_scores.contains_key(&PolyphonicVoice::Vector))
+        .map(|hit| hit.episode.id.as_str())
+        .collect();
+    assert_eq!(vector_ids, ["matching-text"]);
+    Ok(())
+}
+
+fn seed_foreign_vectors(
+    mem: &MnemopiMemorySystem,
+    scope: &ExecutionContextScope,
+) -> Result<(), MnemopiError> {
+    let query = oms_memory_mnemopi::hash_ngram_embed(
+        "zeppelin landing",
+        oms_memory_mnemopi::DEFAULT_EMBEDDING_DIM,
+    );
+    let opposite = query.iter().map(|value| -value).collect();
+    for (id, text, vector) in [
+        ("matching-text", "zeppelin landing", opposite),
+        ("unrelated-text", "orchard harvest", query),
+    ] {
+        let mut input = NewEpisodeInput::new(scope_key(scope), text);
+        input.id = Some(id.to_owned());
+        input.created_at_ms = Some(100);
+        input.embedding = Some(vector);
+        mem.insert_episode(input)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn hash_recall_reprojects_text_for_foreign_vectors_of_the_same_width() -> Result<(), MnemopiError> {
+    let mem = MnemopiMemorySystem::open_in_memory()?;
+    let scope = test_scope("foreign-vectors");
+    seed_foreign_vectors(&mem, &scope)?;
+    check_hash_recall(&mem, &scope)
+}
+
+#[test]
+fn opening_legacy_vectors_does_not_infer_hash_provenance_from_width() -> Result<(), MnemopiError> {
+    let dir = std::env::temp_dir().join(format!("mnemopi-vectors-{}", uuid::Uuid::new_v4()));
+    let path = dir.join("memory.sqlite");
+    let scope = test_scope("legacy-vectors");
+    {
+        let mem = MnemopiMemorySystem::open(&path)?;
+        seed_foreign_vectors(&mem, &scope)?;
+        mem.store()
+            .lock()?
+            .execute("UPDATE episodic_memory SET embedding_fingerprint = ''", [])?;
+    }
+    let mem = MnemopiMemorySystem::open(&path)?;
+    let result = check_hash_recall(&mem, &scope);
+    drop(mem);
+    std::fs::remove_dir_all(dir)?;
+    result
+}
+
 /// Test 1: 5-voice Polyphonic Recall combines FTS5, cosine vector, 2-hop triple graph
 /// (`A -> B -> C`), facts, and temporal decay cleanly + MMR deduplication.
 #[test]
