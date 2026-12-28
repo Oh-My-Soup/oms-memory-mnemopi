@@ -10,9 +10,9 @@ use super::{
     RecallFilter, VOICE_MAX_RESULTS, VoiceHit,
 };
 use crate::db::{
-    DEFAULT_EMBEDDING_DIM, EXCHANGE_TIER, MnemopiError, canonical_text, cosine_similarity,
-    hash_ngram_embed, map_episode_row, normalize_vector, sanitize_finite_f64, tokenize_words,
-    u64_to_i64,
+    DEFAULT_EMBEDDING_DIM, EXCHANGE_TIER, EmbeddingFingerprint, MnemopiError, canonical_text,
+    cosine_similarity, decode_f32_blob, hash_ngram_embed, normalize_vector, sanitize_finite_f64,
+    tokenize_words, u64_to_i64,
 };
 
 /// Single SQL predicate clause for [`RecallFilter`] shared across all five voices (`CS-85`).
@@ -320,50 +320,57 @@ pub(super) fn vector_voice_filtered(
         return Ok(Vec::new());
     }
 
+    let hash_fingerprint = query_embedding
+        .is_none()
+        .then(|| EmbeddingFingerprint::hash_ngram(q_vec.len()));
     let mut stmt = conn.prepare(concat!(
-        "SELECT e.id, e.scope_key, e.content, e.tier, e.importance, e.created_at_ms,
-                e.last_accessed_ms, e.access_count, e.embedding_blob, e.binary_vec, e.forgotten,
-                e.invalidated, e.placement, e.content_digest, e.blob_ref, e.metadata_json
+        "SELECT e.id, e.content, e.embedding_blob, e.embedding_fingerprint
          FROM episodic_memory e
          WHERE e.scope_key = :scope_key AND e.forgotten = 0 AND e.invalidated = 0
            AND (:exchange_ids IS NULL OR e.tier != :exchange_tier
                 OR e.id IN (SELECT value FROM json_each(:exchange_ids)))",
         sql_episode_filter_clause!()
     ))?;
-    let rows = stmt.query_map(
-        named_params! {
-            ":scope_key": scope_key,
-            ":exchange_ids": exchange_ids,
-            ":exchange_tier": EXCHANGE_TIER,
-            ":min_importance": filter.min_importance,
-            ":min_created_at_ms": filter.min_created_at_ms,
-            ":tags_json": filter.tags_json,
-        },
-        map_episode_row,
-    )?;
+    let mut rows = stmt.query(named_params! {
+        ":scope_key": scope_key,
+        ":exchange_ids": exchange_ids,
+        ":exchange_tier": EXCHANGE_TIER,
+        ":min_importance": filter.min_importance,
+        ":min_created_at_ms": filter.min_created_at_ms,
+        ":tags_json": filter.tags_json,
+    })?;
 
     let mut hits = Vec::new();
-    for row in rows {
-        let ep = row?;
-        let cos = match cosine_similarity(&q_vec, &ep.embedding) {
-            Some(similarity) => similarity,
-            None if query_embedding.is_none() => {
-                // Fallback: if an episode was stored with a different external embedding dimension
-                // and caller did not supply a query embedding, project episode content into the
-                // deterministic local hash-ngram space so vector recall remains consistent.
-                let fallback_ep_vec = hash_ngram_embed(&ep.content, q_vec.len());
-                match cosine_similarity(&q_vec, &fallback_ep_vec) {
-                    Some(similarity) => similarity,
-                    None => continue,
-                }
-            }
-            None => continue,
+    while let Some(row) = rows.next()? {
+        // Equal vector lengths do not imply a shared model. A default query can
+        // always project the text locally, including during a partial rebuild.
+        let stored_fp: String = row.get(3)?;
+        let compatible = hash_fingerprint
+            .as_ref()
+            .is_none_or(|fp| fp.fingerprint_sha256 == stored_fp);
+        let stored_cosine = if compatible {
+            let blob: Vec<u8> = row.get(2)?;
+            cosine_similarity(&q_vec, &decode_f32_blob(&blob))
+        } else {
+            None
+        };
+        let cos = if let Some(score) = stored_cosine {
+            score
+        } else if hash_fingerprint.is_some() {
+            let content: String = row.get(1)?;
+            let projected = hash_ngram_embed(&content, q_vec.len());
+            let Some(score) = cosine_similarity(&q_vec, &projected) else {
+                continue;
+            };
+            score
+        } else {
+            continue;
         };
         if cos < min_cosine {
             continue;
         }
         hits.push(VoiceHit {
-            episode_id: ep.id,
+            episode_id: row.get(0)?,
             voice: PolyphonicVoice::Vector,
             raw_score: f64::midpoint(cos, 1.0),
         });

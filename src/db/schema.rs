@@ -315,9 +315,50 @@ pub(super) fn configure_and_init_schema(
     add_embedding_metadata_columns(conn)
 }
 
-/// Add additive embedding fingerprint columns to `episodic_memory` on pre-existing databases
-/// that lack them, and backfill deterministic fingerprints from stored `embedding_blob` byte
-/// lengths.
+/// Only identical projections prove that an unlabelled vector is in the local space.
+/// The table names are fixed here, not taken from the database or the caller.
+fn backfill_embedding_fingerprints(tx: &Transaction<'_>) -> Result<(), MnemopiError> {
+    let hash = EmbeddingFingerprint::hash_ngram(DEFAULT_EMBEDDING_DIM);
+    for table in ["episodic_memory", "working_memory"] {
+        // Collect keys, not all of the old texts and vectors, before modifying the table.
+        let ids = tx
+            .prepare(&format!(
+                "SELECT id FROM {table} WHERE embedding_fingerprint = ''"
+            ))?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut read = tx.prepare(&format!(
+            "SELECT content, embedding_blob FROM {table} WHERE id = ?1"
+        ))?;
+        let mut update = tx.prepare(&format!(
+            "UPDATE {table} SET embedding_provider = ?1,
+            embedding_model = ?2, embedding_dim = ?3, embedding_fingerprint = ?4 WHERE id = ?5"
+        ))?;
+
+        for id in ids {
+            let (content, blob): (String, Vec<u8>) =
+                read.query_row([&id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let dim = blob.len() / size_of::<f32>();
+            let fp = if dim == hash.dimensions
+                && blob == encode_f32_blob(&hash_ngram_embed(&content, hash.dimensions))
+            {
+                hash.clone()
+            } else {
+                EmbeddingFingerprint::external(dim)
+            };
+            update.execute(params![
+                fp.provider_id,
+                fp.model_id,
+                i64::try_from(dim).unwrap_or(0),
+                fp.fingerprint_sha256,
+                id
+            ])?;
+        }
+    }
+    Ok(())
+}
+
+/// Add embedding provenance to old databases before inferring the active model.
 fn add_embedding_metadata_columns(conn: &Connection) -> Result<(), MnemopiError> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let columns = tx
@@ -348,43 +389,6 @@ fn add_embedding_metadata_columns(conn: &Connection) -> Result<(), MnemopiError>
         tx.execute(
             "ALTER TABLE episodic_memory ADD COLUMN embedding_fingerprint TEXT NOT NULL DEFAULT ''",
             [],
-        )?;
-    }
-
-    let default_fp = EmbeddingFingerprint::hash_ngram(DEFAULT_EMBEDDING_DIM);
-    let default_dim_i64 = i64::try_from(DEFAULT_EMBEDDING_DIM).unwrap_or(128);
-    let missing_rows: Vec<(String, i64)> = {
-        let mut stmt = tx.prepare(
-            "SELECT id, LENGTH(embedding_blob) / 4
-             FROM episodic_memory
-             WHERE embedding_fingerprint = ''",
-        )?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
-
-    for (episode_id, raw_dim) in missing_rows {
-        let dim = usize::try_from(raw_dim).unwrap_or(0);
-        let fp = if raw_dim == default_dim_i64 {
-            default_fp.clone()
-        } else {
-            EmbeddingFingerprint::external(dim)
-        };
-        let dim_i64 = i64::try_from(fp.dimensions).unwrap_or(0);
-        tx.execute(
-            "UPDATE episodic_memory
-             SET embedding_provider = ?1,
-                 embedding_model = ?2,
-                 embedding_dim = ?3,
-                 embedding_fingerprint = ?4
-             WHERE id = ?5",
-            params![
-                fp.provider_id,
-                fp.model_id,
-                dim_i64,
-                fp.fingerprint_sha256,
-                episode_id,
-            ],
         )?;
     }
 
@@ -428,41 +432,7 @@ fn add_embedding_metadata_columns(conn: &Connection) -> Result<(), MnemopiError>
         )?;
     }
 
-    let missing_wm_rows: Vec<(String, String, Vec<u8>)> = {
-        let mut stmt = tx.prepare(
-            "SELECT id, content, embedding_blob
-             FROM working_memory
-             WHERE embedding_fingerprint = ''",
-        )?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
-
-    for (wm_id, content, emb_blob) in missing_wm_rows {
-        let expected_hash_blob =
-            encode_f32_blob(&hash_ngram_embed(&content, DEFAULT_EMBEDDING_DIM));
-        let fp = if emb_blob == expected_hash_blob {
-            default_fp.clone()
-        } else {
-            EmbeddingFingerprint::external(emb_blob.len() / 4)
-        };
-        let dim_i64 = i64::try_from(fp.dimensions).unwrap_or(0);
-        tx.execute(
-            "UPDATE working_memory
-             SET embedding_provider = ?1,
-                 embedding_model = ?2,
-                 embedding_dim = ?3,
-                 embedding_fingerprint = ?4
-             WHERE id = ?5",
-            params![
-                fp.provider_id,
-                fp.model_id,
-                dim_i64,
-                fp.fingerprint_sha256,
-                wm_id,
-            ],
-        )?;
-    }
+    backfill_embedding_fingerprints(&tx)?;
 
     // Seed `embedding_metadata` when upgrading an existing database that already contains active
     // episodes so the first provider switch accurately reports model_changed / dimension_changed.
